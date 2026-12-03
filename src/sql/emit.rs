@@ -86,10 +86,13 @@ pub fn needs_quotes(s: &str) -> bool {
 
 /// Emit `parsed` as canonical GoogleSQL into `out` (appending).
 pub fn emit(parsed: &Parsed<'_>, out: &mut String) {
-    emit_with(parsed, &mut NoHooks, out);
+    crate::base::stack::deep(parsed.ast.height(), || emit_with(parsed, &mut NoHooks, out));
 }
 
-/// Emit with substitutions from `hooks`.
+/// Emit with substitutions from `hooks`. Runs on the caller's stack, as
+/// deep as the statement is tall ([`crate::sql::ast::Ast::height`]): a
+/// caller that may hold a long flat chain goes through
+/// [`crate::base::stack::deep`], as [`emit`] does.
 pub fn emit_with<H: Hooks>(parsed: &Parsed<'_>, hooks: &mut H, out: &mut String) {
     Emitter { p: parsed, out, h: hooks }.query(parsed.root);
 }

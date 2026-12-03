@@ -425,7 +425,12 @@ fn parse_event(data: &str, scratch: &mut Scratch) -> Result<EventInfo> {
                 }
             }
             Event::Key(k) if k.eq_plain("usage") => info.usage = parse_usage(&mut s)?,
-            Event::Key(k) if k.eq_plain("error") => return Err(Error::api(0, data.as_bytes())),
+            // Some gateways send `"error": null` with every chunk: only a
+            // value is an error.
+            Event::Key(k) if k.eq_plain("error") => match s.expect()? {
+                Event::Null => {}
+                _ => return Err(Error::api(0, data.as_bytes())),
+            },
             Event::Key(_) => s.skip_value()?,
             _ => return Err(Error::from(crate::base::Error::json("expected key"))),
         }
@@ -523,6 +528,23 @@ mod tests {
         match Error::api(400, body) {
             Error::Api { message, .. } => message,
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// 0.5.6: any `error` member ended the stream, a `null` one included,
+    /// which some gateways send with every chunk.
+    #[test]
+    fn a_null_error_member_is_no_error() {
+        let mut sc = Scratch::default();
+        let ev = r#"{"error":null,"choices":[{"index":0,"delta":{"content":"SEL"}}],"error":null}"#;
+        parse_event(ev, &mut sc).unwrap();
+        assert_eq!(sc.texts, vec![(0, "SEL".to_owned())]);
+        for bad in [
+            r#"{"error":{"message":"overloaded"}}"#,
+            r#"{"error":"overloaded"}"#,
+            r#"{"choices":[],"error":false}"#,
+        ] {
+            assert!(parse_event(bad, &mut Scratch::default()).is_err(), "{bad}");
         }
     }
 

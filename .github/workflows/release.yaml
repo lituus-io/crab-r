@@ -22,8 +22,9 @@ jobs:
   version-gate:
     name: Version gate
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Fetch the pinned sibling repositories
         shell: bash
         env:
@@ -50,6 +51,7 @@ jobs:
     name: Wheel (${{ matrix.name }})
     needs: version-gate
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -62,7 +64,7 @@ jobs:
           - { name: macos-arm64, runner: macos-15, target: aarch64-apple-darwin, args: "" }
           - { name: windows-x86_64, runner: windows-latest, target: x86_64-pc-windows-msvc, args: "" }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Fetch the pinned sibling repositories
         shell: bash
         env:
@@ -79,7 +81,7 @@ jobs:
         with:
           workspaces: bindings/python
           key: wheel-${{ matrix.name }}
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install maturin (and zig for manylinux)
@@ -88,7 +90,7 @@ jobs:
       - name: Build wheel
         shell: bash
         working-directory: bindings/python
-        run: maturin build --release --target ${{ matrix.target }} ${{ matrix.args }} --out dist
+        run: maturin build --release --locked --target ${{ matrix.target }} ${{ matrix.args }} --out dist
       - name: Smoke the wheel (host-native builds only)
         # Cross targets cannot import on this runner; the abi3 tag and
         # metadata were already validated by maturin itself.
@@ -112,14 +114,15 @@ jobs:
     name: Source distribution
     needs: version-gate
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Fetch the pinned sibling repositories
         shell: bash
         env:
           SIBLING_TOKEN: ${{ secrets.SIBLING_REPO_TOKEN || github.token }}
         run: scripts/fetch-siblings.sh
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: pip install maturin
@@ -135,6 +138,7 @@ jobs:
     name: GitHub Release
     needs: [build-wheel, build-sdist]
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: write # create the Release and upload assets
     if: startsWith(github.ref, 'refs/tags/v')
@@ -158,13 +162,17 @@ jobs:
   # documentation from the published crate ([package.metadata.docs.rs]).
   # A dependency released minutes earlier from a sibling repository may not
   # be in the index yet, so publishing retries for up to 20 minutes.
+  # After the wheels and the sdist: a publish cannot be taken back, so
+  # nothing is published from a commit whose wheels do not build or whose
+  # smoke tests fail.
   publish-crate:
     name: Publish to crates.io
-    needs: version-gate
+    needs: [version-gate, build-wheel, build-sdist]
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-')
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Fetch the pinned sibling repositories
         shell: bash
         env:
@@ -193,6 +201,7 @@ jobs:
     name: Publish to PyPI
     needs: [build-wheel, build-sdist]
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     # Tag-gated for real releases; also runnable by hand so a publish-side
     # failure can be retried without minting a new tag (the wheels are rebuilt
     # from the same commit either way).

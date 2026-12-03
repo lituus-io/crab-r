@@ -203,8 +203,12 @@ impl<'a> MetadataGuard<'a> {
         }
         for (_, c) in script.ast.calls.iter() {
             let names = script.ast.names.slice(c.name);
-            let part = |i: usize| names.get(i).map(|n| n.sp.text(sql).trim_matches('`'));
+            let part = |i: usize| names.get(i).map(|n| n.sp.text(sql));
+            // No built-in needs quoting, and a quoted name can hold a whole
+            // routine path in one part (`` `p.d.fn`(1) ``): refused.
+            let quoted = names.iter().any(|n| n.quoted);
             let allowed = match (part(0), part(1)) {
+                _ if quoted => false,
                 (Some(f), None) => !f.eq_ignore_ascii_case("EXTERNAL_QUERY"),
                 (Some(ns), Some(f)) if names.len() == 2 => {
                     BUILTIN_NAMESPACES.iter().any(|b| ns.eq_ignore_ascii_case(b))
@@ -398,6 +402,14 @@ mod tests {
             "SELECT EXTERNAL_QUERY('c', 'SELECT 1')",
             "SELECT AI.GENERATE('x')",
             "SELECT p.d.fn(1) FROM ops.runs",
+            // 0.5.6: a routine path quoted as one name was read as a built-in.
+            "SELECT `p.d.fn`(1) FROM ops.runs",
+            "SELECT `other-proj.ds.leak_udf`(1)",
+            "SELECT `p.d.remote_fn`(table_schema) FROM p.d.INFORMATION_SCHEMA.TABLES",
+            "SELECT `d.fn`(1)",
+            "SELECT `fn`(1)",
+            "SELECT `SAFE`.`PARSE_JSON`(x) FROM ops.events",
+            "SELECT `EXTERNAL_QUERY`('c', 'SELECT 1')",
             "SELECT * FROM ops.runs r, r.items",
             "SELECT * FROM `ops.runs`, `p.mart`.orders",
             "SELECT * FROM `OPS`.runs",

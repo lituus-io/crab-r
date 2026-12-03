@@ -117,7 +117,8 @@ impl Date {
         let (y, m, d) = self.ymd();
         let total = y
             .checked_mul(12)
-            .and_then(|v| v.checked_add(m as i32 - 1 + n))
+            .and_then(|v| v.checked_add(m as i32 - 1))
+            .and_then(|v| v.checked_add(n))
             .ok_or(Error::Date("overflow"))?;
         let (ny, nm) = (total.div_euclid(12), (total.rem_euclid(12) + 1) as u32);
         if !(1..=9999).contains(&ny) {
@@ -322,6 +323,10 @@ mod tests {
         assert_eq!(d("2024-01-31").add_months(1).unwrap(), d("2024-02-29"));
         assert_eq!(d("2026-03-15").add_months(-15).unwrap(), d("2024-12-15"));
         assert!(d("9999-12-01").add_months(1).is_err());
+        // 0.5.6: the sum was taken unchecked before the checked add.
+        for n in [i32::MAX, i32::MIN, i32::MAX - 11, i32::MIN + 11] {
+            assert!(d("2026-12-31").add_months(n).is_err(), "{n}");
+        }
     }
 
     #[test]

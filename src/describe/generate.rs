@@ -656,7 +656,10 @@ pub fn parse_judgement(text: &str, allowed: &[String], check_ids: &[u32]) -> Opt
                 sql: e.to_owned(),
                 query: false,
                 expect: x.str("expect").map(str::to_owned),
-                tests_existing: x.get("tests_existing") == Some(&Value::Bool(true)),
+                // Never an audit of the existing description: only a draft
+                // statement quoted from it is (`parse_draft`), so a judge
+                // cannot flag a description with a claim of its own.
+                tests_existing: false,
             }),
             (None, Some(q)) => j.more_checks.push(DraftCheck {
                 column,
@@ -751,6 +754,20 @@ mod tests {
         ] {
             assert_eq!(testable(s), t, "{s}");
         }
+    }
+
+    /// 0.5.6: a judge's follow-up check never audits the existing
+    /// description, whatever the reply claims.
+    #[test]
+    fn a_judge_cannot_mark_its_own_check_as_an_audit() {
+        let reply = r#"{"verdicts": [], "columns": [],
+          "more_checks": [
+            {"column": "status", "claim": "unique", "expr": "COUNT(*) - COUNT(DISTINCT status)",
+             "expect": "0", "tests_existing": true},
+            {"column": "status", "claim": "q", "sql": "SELECT 1", "tests_existing": true}]}"#;
+        let j = parse_judgement(reply, &cols(), &[1]).unwrap();
+        assert_eq!(j.more_checks.len(), 2);
+        assert!(j.more_checks.iter().all(|c| !c.tests_existing));
     }
 
     #[test]

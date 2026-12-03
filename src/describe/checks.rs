@@ -149,12 +149,21 @@ pub struct Target<'a> {
     pub source: Option<&'a str>,
 }
 
+/// A caller's query as a FROM item. The text is a whole statement as it was
+/// given (a file, standard input): its closing `;` is no part of a
+/// subquery, and the parenthesis closes on a line of its own, so a `--`
+/// comment ending the text cannot take it.
+fn subquery(q: &str) -> String {
+    let q = q.trim_end_matches(|c: char| c == ';' || c.is_whitespace());
+    format!("(\n{q}\n)")
+}
+
 impl Target<'_> {
     /// The FROM item that reads this table's rows.
     fn read_item(&self) -> String {
         match self.source {
             None => format!("`{}`", self.fqn),
-            Some(q) => format!("({q})"),
+            Some(q) => subquery(q),
         }
     }
 
@@ -162,7 +171,7 @@ impl Target<'_> {
     fn runnable(&self, sql: &str) -> String {
         match self.source {
             None => sql.to_owned(),
-            Some(q) => sql.replace(&format!("`{}`", self.fqn), &format!("({q})")),
+            Some(q) => sql.replace(&format!("`{}`", self.fqn), &subquery(q)),
         }
     }
 }
@@ -177,6 +186,28 @@ fn suspicious(s: &str) -> Option<&'static str> {
         return Some("contains a comment marker");
     }
     None
+}
+
+/// A quote character: what follows may be a literal, whose text is data.
+fn has_quote(s: &str) -> bool {
+    s.contains(['\'', '"'])
+}
+
+/// `expr` with runs of whitespace collapsed, unless it holds a string
+/// literal: `'a  b'` is not `'a b'`, so such text is only trimmed.
+fn normalise(expr: &str) -> String {
+    if has_quote(expr) {
+        expr.trim().to_owned()
+    } else {
+        expr.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// Two normalised aggregates that compute the same value, so one may run for
+/// both: the same text, or the same but for letter case where no literal
+/// could tell `'Y'` from `'y'`.
+fn same_aggregate(a: &str, b: &str) -> bool {
+    a == b || (!has_quote(a) && a.eq_ignore_ascii_case(b))
 }
 
 fn opts(fqn: &str) -> BindOpts<'_> {
@@ -200,7 +231,7 @@ fn guard_aggregate(
     if let Some(why) = suspicious(expr) {
         return Err(why.into());
     }
-    let norm = expr.split_whitespace().collect::<Vec<_>>().join(" ");
+    let norm = normalise(expr);
     if norm.is_empty() {
         return Err("empty expression".into());
     }
@@ -358,7 +389,7 @@ pub async fn run<W: Warehouse>(
     for (i, c) in checks.iter().enumerate() {
         match &c.sql {
             CheckSql::Aggregate(e) => match guard_aggregate(e, t, cat, &mut p, &mut b) {
-                Ok(norm) => match aggs.iter_mut().find(|(x, _)| x.eq_ignore_ascii_case(&norm)) {
+                Ok(norm) => match aggs.iter_mut().find(|(x, _)| same_aggregate(x, &norm)) {
                     Some((_, ids)) => ids.push(i),
                     None => aggs.push((norm, vec![i])),
                 },
@@ -465,7 +496,9 @@ pub async fn run<W: Warehouse>(
                     if failed.contains(&k) {
                         continue;
                     }
-                    let v = if r.batch.rows() > 0 && k < r.batch.columns.len() {
+                    // By this column's own length: after a retry the
+                    // columns of dropped expressions are empty, the first too.
+                    let v = if r.batch.columns.get(k).is_some_and(|c| !c.is_empty()) {
                         render(&r.batch, k, 0)
                     } else {
                         "NULL".into()
@@ -523,7 +556,27 @@ pub async fn run<W: Warehouse>(
 
 #[cfg(test)]
 mod tests {
-    use super::evaluate;
+    use super::{evaluate, subquery};
+
+    /// 0.5.6: a query given whole (`--sql FILE`) was wrapped as it stood, so
+    /// its closing `;` broke every check, and a `--` comment at its end took
+    /// the closing parenthesis.
+    #[test]
+    fn a_whole_statement_wraps_as_a_subquery() {
+        let mut p = crate::sql::Parser::new();
+        for q in [
+            "SELECT 1 AS x",
+            "SELECT 1 AS x;",
+            "SELECT 1 AS x ;\n\n",
+            "SELECT 1 AS x;;  ",
+            "SELECT 1 AS x -- the end",
+            "SELECT 1 AS x -- the end\n",
+            "SELECT 1 AS x /* done */;",
+        ] {
+            let sql = format!("SELECT (COUNT(*)) AS c0 FROM {}", subquery(q));
+            assert!(p.parse(&sql, crate::sql::Mode::Full).is_ok(), "{sql:?}");
+        }
+    }
 
     #[test]
     fn expectations_are_compared_mechanically() {

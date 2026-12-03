@@ -8,7 +8,8 @@
 
 use crab_r::catalog::{Catalog, CatalogBuilder, ColumnSpec, TableKind, TableSpec};
 use crab_r::describe::trace::trace;
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, Criterion};
+use std::hint::black_box;
 
 fn col(path: &str, ty: &str, o: u32) -> ColumnSpec {
     ColumnSpec {

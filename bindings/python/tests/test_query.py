@@ -30,6 +30,9 @@ FORBIDDEN = [
     "SELECT 1; SELECT * FROM p.d.t",
     "DELETE FROM ops.resource_health WHERE TRUE",
     "SELECT * FROM EXTERNAL_QUERY('c', 'SELECT 1')",
+    # 0.5.6: a routine path quoted as one name was read as a built-in.
+    "SELECT `other-proj.ds.leak_udf`(1)",
+    "SELECT `p.d.remote_fn`(table_schema) FROM p.d.INFORMATION_SCHEMA.TABLES",
 ]
 
 SCHEMA = {"fields": [

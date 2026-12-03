@@ -386,3 +386,155 @@ fn geography_json_and_arrays_are_not_comparable() {
         )
         .ok());
 }
+
+/// Regression (0.5.6): an argument named like a date part was bound as one
+/// before any column was looked for, in every function and position, so
+/// `MAX(date)` read no column: no lineage, no type, no grouping check.
+#[test]
+fn a_column_named_like_a_date_part_is_the_column() {
+    let mut b = CatalogBuilder::new("proj");
+    b.add_table(table(
+        "shop",
+        "events",
+        false,
+        vec![
+            col("id", "INT64", 1),
+            col("date", "DATE", 2),
+            col("year", "INT64", 3),
+            col("month", "STRING", 4),
+        ],
+    ));
+    let c = Catalog::from_bytes(objstore_r::Bytes::from(b.build(1, 0).unwrap())).unwrap();
+    // The columns a statement reads, by name.
+    let reads = |sql: &str| {
+        let mut p = Parser::new();
+        let parsed = p.parse(sql, Mode::Full).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let mut binder = Binder::new();
+        let bound = binder.bind(&parsed, &c, OPTS);
+        assert!(bound.diags.is_empty(), "{sql}: {:?}", bound.diags);
+        let mut names: Vec<String> =
+            bound.columns.iter().map(|&k| c.column(k).unwrap().path.to_owned()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(reads("SELECT MAX(date) FROM events"), ["date"]);
+    assert_eq!(reads("SELECT SUM(year), MIN(month) FROM events"), ["month", "year"]);
+    assert_eq!(reads("SELECT DATE_TRUNC(date, MONTH) FROM events"), ["date"]);
+    assert_eq!(reads("SELECT COUNT(DISTINCT date) FROM events"), ["date"]);
+    assert_eq!(reads("SELECT FORMAT_DATE('%Y', date) FROM events"), ["date"]);
+    assert_eq!(reads("SELECT DATE_DIFF(CURRENT_DATE(), `date`, DAY) FROM events"), ["date"]);
+    assert_eq!(reads("SELECT year, MAX(date) FROM events GROUP BY year"), ["date", "year"]);
+    // A part where a part goes is still a part, column of that name or not.
+    assert_eq!(reads("SELECT DATE_TRUNC(date, YEAR) FROM events"), ["date"]);
+    assert_eq!(reads("SELECT DATE_DIFF(CURRENT_DATE(), date, MONTH) FROM events"), ["date"]);
+    assert_eq!(reads("SELECT EXTRACT(YEAR FROM date) FROM events"), ["date"]);
+    assert_eq!(reads("SELECT LAST_DAY(date, MONTH) FROM events"), ["date"]);
+    assert_eq!(
+        reads("SELECT TIMESTAMP_TRUNC(CURRENT_TIMESTAMP(), DAY) FROM events"),
+        Vec::<String>::new()
+    );
+    // The type is the column's, so a numeric rule sees it.
+    let (kinds, _) = check(&c, "SELECT SUM(month) FROM events", Mode::Strict);
+    assert_eq!(kinds, [DiagKind::NotNumeric]);
+    // And an ungrouped one is caught.
+    let (kinds, _) = check(&c, "SELECT year, MAX(id) FROM events GROUP BY month", Mode::Strict);
+    assert!(!kinds.is_empty());
+}
+
+fn canon(c: &Catalog, sql: &str) -> String {
+    let mut p = Parser::new();
+    let parsed = p.parse(sql, Mode::Full).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let mut b = Binder::new();
+    let bound = b.bind(&parsed, c, BindOpts { mode: Mode::Full, ..OPTS });
+    crab_r::ir::canon::to_canonical_sql(&parsed, bound, c)
+}
+
+/// Regression (0.5.6): the canonical SQL of a dotted name kept only what the
+/// name resolved to, so navigation below it was dropped (`s.x` through a CTE
+/// became `s`) or, two levels down, written twice over (`t1.sc.s.x`).
+#[test]
+fn canonical_sql_keeps_navigation_below_a_resolved_name() {
+    let mut b = CatalogBuilder::new("proj");
+    b.add_table(table(
+        "shop",
+        "docs",
+        false,
+        vec![
+            col("id", "INT64", 1),
+            col("j", "JSON", 2),
+            col("s", "STRUCT<x INT64, y STRING>", 3),
+            col("s.x", "INT64", 3),
+            col("s.y", "STRING", 3),
+        ],
+    ));
+    let c = Catalog::from_bytes(objstore_r::Bytes::from(b.build(1, 0).unwrap())).unwrap();
+    // Catalogued paths: as before.
+    assert_eq!(canon(&c, "SELECT s.x FROM docs"), "SELECT t0.s.x FROM `proj.shop.docs` AS t0");
+    assert_eq!(canon(&c, "SELECT d.s.x FROM docs d"), "SELECT t0.s.x FROM `proj.shop.docs` AS t0");
+    // Below a derived column, unqualified and qualified.
+    let through = canon(&c, "WITH c AS (SELECT s FROM docs) SELECT s.x FROM c");
+    assert!(through.ends_with("SELECT t1.s.x FROM c AS t1"), "{through}");
+    let through = canon(&c, "WITH c AS (SELECT s FROM docs) SELECT c.s.x FROM c");
+    assert!(through.ends_with("SELECT t1.s.x FROM c AS t1"), "{through}");
+    let through = canon(&c, "SELECT q.s.y FROM (SELECT s FROM docs) AS q");
+    assert!(through.starts_with("SELECT t1.s.y FROM"), "{through}");
+    // Into a JSON column, to any depth.
+    assert_eq!(canon(&c, "SELECT j.a FROM docs"), "SELECT t0.j.a FROM `proj.shop.docs` AS t0");
+    assert_eq!(
+        canon(&c, "SELECT d.j.a.b FROM docs d"),
+        "SELECT t0.j.a.b FROM `proj.shop.docs` AS t0"
+    );
+    // A table the catalog does not hold: every name of the path.
+    let opaque = canon(&c, "SELECT u.a.b, u.a FROM elsewhere.t AS u");
+    assert!(opaque.starts_with("SELECT t0.a.b, t0.a FROM"), "{opaque}");
+    // What is written re-parses and means the same.
+    for sql in [
+        "WITH c AS (SELECT s FROM docs) SELECT c.s.x, s.y FROM c",
+        "SELECT d.j.a.b, j.c FROM docs d",
+    ] {
+        let once = canon(&c, sql);
+        assert_eq!(fp(&c, sql).0, fp(&c, &once).0, "{sql} -> {once}");
+    }
+}
+
+/// Regression (0.5.6): fingerprints that could not tell two queries apart:
+/// which field below a derived or JSON column, which CTE, which uncatalogued
+/// table. The engine runs one candidate per fingerprint.
+#[test]
+fn fingerprints_tell_fields_ctes_and_unknown_tables_apart() {
+    let mut b = CatalogBuilder::new("proj");
+    b.add_table(table(
+        "shop",
+        "docs",
+        false,
+        vec![
+            col("id", "INT64", 1),
+            col("j", "JSON", 2),
+            col("s", "STRUCT<x INT64, y STRING>", 3),
+            col("s.x", "INT64", 3),
+            col("s.y", "STRING", 3),
+        ],
+    ));
+    let c = Catalog::from_bytes(objstore_r::Bytes::from(b.build(1, 0).unwrap())).unwrap();
+    let differ = |a: &str, b: &str| assert_ne!(fp(&c, a).0, fp(&c, b).0, "{a} / {b}");
+    let same = |a: &str, b: &str| assert_eq!(fp(&c, a).0, fp(&c, b).0, "{a} / {b}");
+    differ("SELECT j.a FROM docs", "SELECT j.b FROM docs");
+    differ("SELECT j.a FROM docs", "SELECT j FROM docs");
+    differ(
+        "WITH c AS (SELECT s FROM docs) SELECT s.x FROM c",
+        "WITH c AS (SELECT s FROM docs) SELECT s.y FROM c",
+    );
+    differ(
+        "WITH a AS (SELECT id FROM docs), b AS (SELECT id + 1 AS id FROM docs) SELECT id FROM a",
+        "WITH a AS (SELECT id FROM docs), b AS (SELECT id + 1 AS id FROM docs) SELECT id FROM b",
+    );
+    differ("SELECT x FROM elsewhere.one", "SELECT x FROM elsewhere.two");
+    // Spelling still does not matter.
+    same("SELECT j.a FROM docs", "select J.A from docs");
+    same("SELECT d.j.a FROM docs d", "SELECT j.a FROM docs");
+    same("SELECT x FROM elsewhere.one", "SELECT x FROM Elsewhere.ONE");
+    same(
+        "WITH c AS (SELECT s FROM docs) SELECT c.s.x FROM c",
+        "WITH c AS (SELECT s FROM docs) SELECT s.x FROM c",
+    );
+}

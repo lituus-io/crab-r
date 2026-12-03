@@ -274,13 +274,9 @@ pub fn tokenize(src: &str, out: &mut Vec<Token>) -> Result<(), LexError> {
         }
         let start = i;
         // String / bytes literals with optional r/b prefixes (any order, case-insensitive).
-        let (mut is_raw, mut is_bytes, mut q) = (false, false, i);
+        let (mut is_bytes, mut q) = (false, i);
         while q < n && q - i < 2 && matches!(b[q], b'r' | b'R' | b'b' | b'B') {
-            if matches!(b[q], b'r' | b'R') {
-                is_raw = true;
-            } else {
-                is_bytes = true;
-            }
+            is_bytes |= matches!(b[q], b'b' | b'B');
             q += 1;
         }
         // Letters are a prefix only when a quote follows them immediately.
@@ -293,13 +289,12 @@ pub fn tokenize(src: &str, out: &mut Vec<Token>) -> Result<(), LexError> {
                     return Err(err(start, "unterminated string", true));
                 }
                 let d = b[j];
-                if d == b'\\' && !is_raw {
+                if d == b'\\' {
+                    // A backslash takes the character after it with it, in a
+                    // raw string too (where both stay in the value): `r'\\'`
+                    // is two backslashes and ends at its second quote, and
+                    // `r'\''` does not end at its first.
                     j += 2;
-                    continue;
-                }
-                if d == b'\\' && is_raw {
-                    // Raw strings still cannot end on an escaped quote.
-                    j += if b.get(j + 1) == Some(&quote) { 2 } else { 1 };
                     continue;
                 }
                 if !triple && d == b'\n' {
@@ -487,6 +482,16 @@ pub fn tokenize(src: &str, out: &mut Vec<Token>) -> Result<(), LexError> {
     Ok(())
 }
 
+/// The next `n` hex digits as one character; `None` when they are not there
+/// or name no character.
+fn hex(chars: &mut std::str::Chars<'_>, n: usize) -> Option<char> {
+    let mut v = 0u32;
+    for _ in 0..n {
+        v = v.checked_mul(16)?.checked_add(chars.next()?.to_digit(16)?)?;
+    }
+    char::from_u32(v)
+}
+
 /// The value of a string literal token's source text (`'a\'b'`, `r"x"`,
 /// triple-quoted): quotes removed, escapes decoded (not for raw strings).
 /// `None` for bytes literals and malformed text.
@@ -527,7 +532,27 @@ pub fn string_value(raw: &str) -> Option<std::borrow::Cow<'_, str>> {
             'n' => out.push('\n'),
             't' => out.push('\t'),
             'r' => out.push('\r'),
-            '0' => out.push('\0'),
+            'a' => out.push('\u{7}'),
+            'b' => out.push('\u{8}'),
+            'f' => out.push('\u{c}'),
+            'v' => out.push('\u{b}'),
+            'x' | 'X' => out.push(hex(&mut chars, 2)?),
+            'u' => out.push(hex(&mut chars, 4)?),
+            'U' => out.push(hex(&mut chars, 8)?),
+            // `\ooo`: exactly three octal digits. A lone `\0` stays NUL.
+            first @ '0'..='3' => {
+                let rest = chars.as_str().as_bytes();
+                match (rest.first(), rest.get(1)) {
+                    (Some(second @ b'0'..=b'7'), Some(third @ b'0'..=b'7')) => {
+                        let octal = |digit: u8| u32::from(digit - b'0');
+                        let value = octal(first as u8) * 64 + octal(*second) * 8 + octal(*third);
+                        out.push(char::from_u32(value)?);
+                        chars.nth(1);
+                    }
+                    _ if first == '0' => out.push('\0'),
+                    _ => out.push(first),
+                }
+            }
             other => out.push(other),
         }
     }
@@ -638,6 +663,47 @@ mod tests {
         assert_eq!(string_value("'''x'y'''").as_deref(), Some("x'y"));
         assert_eq!(string_value("b'x'"), None);
         assert_eq!(string_value("'unterminated"), None);
+    }
+
+    /// 0.5.6: escapes other than `\n \t \r \0` decoded to the letter after
+    /// the backslash (`'\x41'` read as `x41`), so a literal never matched
+    /// the value it names.
+    #[test]
+    fn every_escape_decodes_to_its_character() {
+        let v = |s: &str| string_value(s).map(std::borrow::Cow::into_owned);
+        assert_eq!(v(r"'\x41\X42'").as_deref(), Some("AB"));
+        assert_eq!(v(r"'caf\u00e9'").as_deref(), Some("café"));
+        assert_eq!(v(r"'\U0001F980'").as_deref(), Some("🦀"));
+        assert_eq!(v(r"'\101\060'").as_deref(), Some("A0"));
+        assert_eq!(v(r"'\a\b\f\v'").as_deref(), Some("\u{7}\u{8}\u{c}\u{b}"));
+        assert_eq!(v(r"'a\0b'").as_deref(), Some("a\0b"));
+        assert_eq!(v(r"'\\ \' \? \`'").as_deref(), Some("\\ ' ? `"));
+        // Malformed: no value, never a guess.
+        assert_eq!(v(r"'\xZZ'"), None);
+        assert_eq!(v(r"'\u12'"), None);
+        assert_eq!(v(r"'\UFFFFFFFF'"), None);
+        assert_eq!(v(r"'\uD800'"), None);
+        // Raw: nothing is decoded.
+        assert_eq!(v(r"r'\x41\\'").as_deref(), Some(r"\x41\\"));
+    }
+
+    /// 0.5.6: in a raw string a backslash takes the next character with it,
+    /// so `r'\\'` ends at its second quote. It was read as unterminated.
+    #[test]
+    fn raw_strings_pair_their_backslashes() {
+        let toks = |s: &str| {
+            let mut v = Vec::new();
+            tokenize(s, &mut v).map(|()| v.len())
+        };
+        assert_eq!(toks(r"r'\\' , 1"), Ok(4));
+        assert_eq!(toks(r"r'\\\\'"), Ok(2));
+        assert_eq!(toks(r"r'\'' , 1"), Ok(4));
+        assert_eq!(toks(r#"r"\\" x"#), Ok(3));
+        assert_eq!(toks(r"rb'\\' x"), Ok(3));
+        assert!(toks(r"r'\'").is_err(), "the quote is taken: unterminated");
+        assert!(toks(r"r'\\\'").is_err());
+        assert!(toks("r'\\").is_err(), "a backslash at the end of input");
+        assert_eq!(string_value(r"r'\\'").as_deref(), Some(r"\\"));
     }
 
     #[test]

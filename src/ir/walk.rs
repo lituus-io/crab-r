@@ -165,3 +165,67 @@ pub fn span_in(ast: &Ast, src: &str, e: ExprId) -> Sp {
         Sp { start: lo, end: end as u32 }
     }
 }
+
+/// Run `f` on the names of a dotted name (`a`, `a.b.c`), head first;
+/// `None` when the chain does not start at a name. Names of up to eight
+/// parts (all but the rarest) are gathered on the stack.
+pub(crate) fn with_chain_names<R>(
+    ast: &Ast,
+    e: ExprId,
+    f: impl FnOnce(&[crate::sql::ast::Name]) -> R,
+) -> Option<R> {
+    use crate::sql::ast::Name;
+    let mut depth = 1usize;
+    let mut cur = e;
+    while let Expr::Field { base, .. } = ast.exprs[cur] {
+        depth += 1;
+        cur = base;
+    }
+    let Expr::Ident(head) = ast.exprs[cur] else { return None };
+    let mut inline = [head; 8];
+    let mut spilled = Vec::new();
+    let names: &mut [Name] = if depth <= inline.len() {
+        &mut inline[..depth]
+    } else {
+        spilled.resize(depth, head);
+        &mut spilled
+    };
+    let mut cur = e;
+    let mut at = depth;
+    while let Expr::Field { base, field } = ast.exprs[cur] {
+        at -= 1;
+        names[at] = field;
+        cur = base;
+    }
+    Some(f(names))
+}
+
+/// Where the part of a dotted name that its resolution does not cover
+/// begins. `names` resolved to something spelled `covered` (a column's
+/// catalog path, a derived column's name), reached through the relation
+/// named `rel` or directly; what follows is navigation into the value
+/// (`s.x` below a derived `s`, `j.a` into a JSON column), which a rewrite
+/// of the name must keep. `names.len()` when nothing follows, or when the
+/// name does not spell `covered` at all.
+pub(crate) fn uncovered(
+    src: &str,
+    names: &[crate::sql::ast::Name],
+    rel: Option<&str>,
+    covered: &str,
+) -> usize {
+    let spells = |from: usize| {
+        let mut i = from;
+        for seg in covered.split('.') {
+            if !names.get(i).is_some_and(|n| n.sp.text(src).eq_ignore_ascii_case(seg)) {
+                return None;
+            }
+            i += 1;
+        }
+        Some(i)
+    };
+    // Qualified by its relation first, as the binder resolves it.
+    let qualified = rel
+        .filter(|r| names.first().is_some_and(|n| n.sp.text(src).eq_ignore_ascii_case(r)))
+        .and_then(|_| spells(1));
+    qualified.or_else(|| spells(0)).unwrap_or(names.len())
+}

@@ -747,6 +747,8 @@ pub struct Ast {
     pub set_exprs: Pool<SetExpr>,
     pub ctes: Pool<Cte>,
     pub queries: Pool<Query>,
+    /// See [`Ast::height`].
+    height: u32,
 }
 
 impl Ast {
@@ -777,6 +779,20 @@ impl Ast {
         self.set_exprs.clear();
         self.ctes.clear();
         self.queries.clear();
+        self.height = 0;
+    }
+
+    /// An upper bound on how deep a walk over what was parsed recurses: the
+    /// longest chain of operators, set operations and joins from a root to a
+    /// leaf, as the parser measured it. A walk hands it to
+    /// [`crate::base::stack::deep`].
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub(crate) fn set_height(&mut self, height: u32) {
+        self.height = height;
     }
 
     /// A restore point: every pool's length.

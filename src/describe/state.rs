@@ -32,7 +32,7 @@ use crate::lineage::Column;
 use graph_r::format::base::eflags::EXACT;
 use graph_r::format::base::nflags::PINNED;
 use graph_r::{DocRecord, EdgeType, Outcome, Snapshot, Store, Touch, Txn, UrlKey};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Attribute keys of the describe state.
 pub mod attr {
@@ -135,21 +135,21 @@ pub fn save(store: &Store, report: &Report, now_ms: u64) -> graph_r::Result<()> 
         // from the store so staging through `w` can borrow it mutably.
         let snap = store.snapshot();
         // Hierarchy: root → datasets → tables, unioned with what is recorded.
-        // Nodes written in this batch: lineage endpoints never re-upsert them.
-        let mut written: HashSet<UrlKey> = HashSet::new();
         let root = UrlKey::of(ROOT);
         if snap.node(root).is_none() {
             upsert(w, ROOT, "bigquery", None, 0, now_ms)?;
         }
-        let mut datasets: BTreeSet<(String, String)> = BTreeSet::new();
+        // Each dataset with its tables, grouped in one pass (a project-wide
+        // report was scanned whole once per dataset).
+        let mut datasets: BTreeMap<(&str, &str), Vec<&TableReport>> = BTreeMap::new();
         for t in &report.tables {
             if let Some((p, d, _)) = crate::base::key::split_fqn(&t.table) {
-                datasets.insert((p.to_owned(), d.to_owned()));
+                datasets.entry((p, d)).or_default().push(t);
             }
         }
         let mut root_edges: BTreeSet<UrlKey> =
             edges_of(&snap, root, EdgeType::Contains).into_iter().collect();
-        for (p, d) in &datasets {
+        for ((p, d), members) in &datasets {
             let url = uri.dataset(p, d).to_owned();
             let key = UrlKey::of(&url);
             if snap.node(key).is_none() {
@@ -158,9 +158,7 @@ pub fn save(store: &Store, report: &Report, now_ms: u64) -> graph_r::Result<()> 
             root_edges.insert(key);
             let mut tables: BTreeSet<UrlKey> =
                 edges_of(&snap, key, EdgeType::Contains).into_iter().collect();
-            for t in report.tables.iter().filter(|t| {
-                crate::base::key::split_fqn(&t.table).is_some_and(|(tp, td, _)| tp == p && td == d)
-            }) {
+            for t in members {
                 if let Some(u) = table_uri(&mut uri, &t.table) {
                     tables.insert(UrlKey::of(&u));
                 }
@@ -172,6 +170,7 @@ pub fn save(store: &Store, report: &Report, now_ms: u64) -> graph_r::Result<()> 
             root_edges.into_iter().map(|k| (k, EdgeType::Contains, 1)).collect();
         w.set_edges(root, &root_edges);
 
+        let mut links = Links::default();
         for t in &report.tables {
             let Some(turl) = table_uri(&mut uri, &t.table) else { continue };
             let tkey = UrlKey::of(&turl);
@@ -179,11 +178,33 @@ pub fn save(store: &Store, report: &Report, now_ms: u64) -> graph_r::Result<()> 
                 touch(w, tkey, Outcome::Unchanged, now_ms)?;
                 continue;
             }
-            save_table(w, &snap, &mut uri, &mut written, t, &turl, now_ms)?;
+            save_table(w, &snap, &mut uri, &mut links, t, &turl, now_ms)?;
             touch(w, tkey, Outcome::Changed, now_ms)?;
+        }
+        // Each consumer once, with every column of this save it reads. A
+        // column described in this save keeps the sources its own trace gave.
+        for (key, edges) in &links.consumers {
+            if !links.described.contains(key) {
+                w.set_edges_with_flags(*key, edges);
+            }
         }
         Ok(())
     })
+}
+
+/// The `Derives` edges of consumers outside the described columns, gathered
+/// over a whole save. An edge set is replaced whole, so a consumer that reads
+/// two described columns is staged once with both, never once per column
+/// (where the last write would keep only its own).
+#[derive(Default)]
+struct Links {
+    /// Consumer → its `Derives` edges: what is recorded (weights and flags
+    /// kept), then each described column it reads.
+    consumers: BTreeMap<UrlKey, Vec<(UrlKey, EdgeType, u16, u8)>>,
+    /// Columns this save describes: their edges come from their own sources.
+    described: HashSet<UrlKey>,
+    /// Nodes written in this save: lineage endpoints never re-upsert them.
+    written: HashSet<UrlKey>,
 }
 
 fn touch(w: &mut Txn<'_>, key: UrlKey, outcome: Outcome, now: u64) -> graph_r::Result<()> {
@@ -194,7 +215,7 @@ fn save_table(
     w: &mut Txn<'_>,
     snap: &Snapshot<'_>,
     uri: &mut UriBuf,
-    written: &mut HashSet<UrlKey>,
+    links: &mut Links,
     t: &TableReport,
     turl: &str,
     now: u64,
@@ -229,14 +250,14 @@ fn save_table(
         w.set_attrs(tkey, &attrs)?;
     }
     upsert(w, turl, &t.table, t.description.as_deref(), t.prekey, now)?;
-    written.insert(tkey);
+    links.written.insert(tkey);
 
     let mut table_edges = Vec::new();
     for c in &t.columns {
         let col = Column::new(t.table.clone(), &c.column);
         let Some(curl) = column_uri(uri, &col) else { continue };
         let ckey = upsert(w, &curl, &c.column, c.description.as_deref(), 0, now)?;
-        written.insert(ckey);
+        links.written.insert(ckey);
         table_edges.push((ckey, EdgeType::Contains, 1));
         let transform =
             c.transform.map(|x| format!("{x:?}").to_ascii_lowercase()).unwrap_or_default();
@@ -271,7 +292,7 @@ fn save_table(
             );
         let mut derives = Vec::new();
         for s in &c.sources {
-            if let Some(key) = external(w, snap, uri, written, s, now)? {
+            if let Some(key) = external(w, snap, uri, &mut links.written, s, now)? {
                 derives.push((key, EdgeType::Derives, 1, if exact { EXACT } else { 0 }));
             }
         }
@@ -279,20 +300,21 @@ fn save_table(
             declared(snap, ckey, &mut derives);
         }
         w.set_edges_with_flags(ckey, &derives);
+        links.described.insert(ckey);
         for k in &c.consumers {
-            let Some(key) = external(w, snap, uri, written, k, now)? else { continue };
-            let mut theirs: Vec<(UrlKey, EdgeType, u16)> = edges_of(snap, key, EdgeType::Derives)
-                .into_iter()
-                .map(|d| (d, EdgeType::Derives, 1))
-                .collect();
+            let Some(key) = external(w, snap, uri, &mut links.written, k, now)? else { continue };
+            let theirs = links.consumers.entry(key).or_insert_with(|| {
+                let mut recorded = Vec::new();
+                declared(snap, key, &mut recorded);
+                recorded
+            });
             if !theirs.iter().any(|e| e.0 == ckey) {
-                theirs.push((ckey, EdgeType::Derives, 1));
+                theirs.push((ckey, EdgeType::Derives, 1, 0));
             }
-            w.set_edges(key, &theirs);
         }
     }
     for k in &t.conditions {
-        if let Some(key) = external(w, snap, uri, written, k, now)? {
+        if let Some(key) = external(w, snap, uri, &mut links.written, k, now)? {
             table_edges.push((key, EdgeType::Conditions, 1));
         }
     }

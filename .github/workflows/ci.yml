@@ -10,6 +10,12 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same pull request replaces the run in flight; pushes
+# to main each run to the end.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   CARGO_INCREMENTAL: 0
@@ -25,8 +31,9 @@ jobs:
   fmt:
     name: Format and dependency policy
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Fetch the pinned sibling repositories
         shell: bash
         env:
@@ -34,8 +41,14 @@ jobs:
         run: scripts/fetch-siblings.sh
       # The release checkout resolves against these same sibling pins and
       # refuses to publish a lockfile it had to rewrite; fail here instead.
-      - name: Cargo.lock matches the pinned siblings
-        run: cargo metadata --locked --format-version 1 > /dev/null
+      # All three: the binding's lockfile is what the PyPI wheels are built
+      # from and what the Security workflow audits, the fuzz one what the
+      # fuzz targets build from.
+      - name: Every Cargo.lock matches the pinned siblings
+        run: |
+          for manifest in Cargo.toml bindings/python/Cargo.toml fuzz/Cargo.toml; do
+            cargo metadata --locked --format-version 1 --manifest-path "$manifest" > /dev/null
+          done
       - run: rustup show
       - run: cargo fmt --all --check
       - run: python3 scripts/check_deps.py
@@ -44,8 +57,9 @@ jobs:
     name: Clippy
     needs: fmt
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Fetch the pinned sibling repositories
         shell: bash
         env:
@@ -59,12 +73,13 @@ jobs:
     name: Test (${{ matrix.os }})
     needs: fmt
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-15, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Fetch the pinned sibling repositories
         shell: bash
         env:
@@ -81,8 +96,9 @@ jobs:
     name: Fuzz targets build
     needs: fmt
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Fetch the pinned sibling repositories
         shell: bash
         env:
@@ -92,18 +108,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: fuzz
-      - run: cargo check --manifest-path fuzz/Cargo.toml --all-targets
+      - run: cargo check --locked --manifest-path fuzz/Cargo.toml --all-targets
 
   python:
     name: Python package (${{ matrix.os }})
     needs: fmt
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-15, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Fetch the pinned sibling repositories
         shell: bash
         env:
@@ -114,7 +131,7 @@ jobs:
         with:
           workspaces: bindings/python
           key: pyo3-${{ matrix.os }}
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Fmt and clippy the binding
@@ -130,5 +147,5 @@ jobs:
           python -m venv .venv
           . .venv/bin/activate 2>/dev/null || . .venv/Scripts/activate
           pip install maturin pytest
-          maturin develop --release --features testing
+          maturin develop --release --locked --features testing
           pytest tests/ -v

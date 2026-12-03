@@ -237,3 +237,63 @@ fn one_invalid_aggregate_does_not_sink_the_others() {
     );
     assert!(!runs[0].0.contains("LENGTH(status)") && runs[0].0.contains("AS c1"), "{}", runs[0].0);
 }
+
+/// Regression (0.5.6): the retry pads a dropped expression with an empty
+/// column, and the row count was read from the first column, so a culprit
+/// in first place made every surviving check answer NULL.
+#[test]
+fn a_culprit_in_first_place_does_not_null_the_others() {
+    let c = cat();
+    let t = Target {
+        id: c.find_table("d", "orders").unwrap(),
+        fqn: "p.d.orders",
+        bytes: 1 << 20,
+        source: None,
+    };
+    let w = Wh { scan: 1 << 20, fail_on: Some("LENGTH(status) > 100"), ..Wh::default() };
+    let checks = vec![
+        agg(1, "COUNTIF(LENGTH(status) > 100)"),
+        agg(2, "COUNTIF(amount < 0)"),
+        agg(3, "MAX(amount)"),
+    ];
+    let (res, _) = block_on(run(&w, &c, t, &checks, RunnerConfig::default()));
+    assert!(matches!(&res[0].outcome, Outcome::Failed(_)), "{:?}", res[0].outcome);
+    assert_eq!(res[1].outcome, Outcome::Value("0".into()));
+    assert_eq!(res[2].outcome, Outcome::Value("10".into()));
+}
+
+/// Regression (0.5.6): aggregates were merged ignoring letter case and with
+/// whitespace collapsed, literals included, so a check on `'y'` was given
+/// the count for `'Y'`, and `'a  b'` was sent as `'a b'`.
+#[test]
+fn literals_are_never_folded_or_squeezed() {
+    let c = cat();
+    let t = Target {
+        id: c.find_table("d", "orders").unwrap(),
+        fqn: "p.d.orders",
+        bytes: 1 << 20,
+        source: None,
+    };
+    let w = Wh { scan: 1 << 20, ..Wh::default() };
+    let checks = vec![
+        agg(1, "COUNTIF(status = 'Y')"),
+        agg(2, "COUNTIF(status = 'y')"),
+        agg(3, "  COUNTIF(status = 'a  b')  "),
+        agg(4, "COUNTIF(status = 'Y')"), // the same text: still one expression
+        agg(5, "countif(amount   < 0)"),
+        agg(6, "COUNTIF(amount < 0)"), // no literal: case and spacing fold
+    ];
+    let (res, _) = block_on(run(&w, &c, t, &checks, RunnerConfig::default()));
+    let runs = w.runs.borrow();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        runs[0].0,
+        "SELECT (COUNTIF(status = 'Y')) AS c0, (COUNTIF(status = 'y')) AS c1, \
+         (COUNTIF(status = 'a  b')) AS c2, (countif(amount < 0)) AS c3 FROM `p.d.orders`"
+    );
+    let v = |i: usize| res[i].outcome.clone();
+    assert_eq!(v(0), Outcome::Value("0".into()));
+    assert_eq!(v(1), Outcome::Value("10".into()), "its own column, not the first check's");
+    assert_eq!(v(3), v(0));
+    assert_eq!(v(5), v(4));
+}

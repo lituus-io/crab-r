@@ -123,6 +123,10 @@ pub fn referenced_tables_with(
 /// whether everything was placed.
 #[must_use]
 pub fn walk_script(script: &Script<'_>, default_dataset: Option<DatasetRef<'_>>) -> Refs {
+    crate::base::stack::deep(script.ast.height(), || walk_here(script, default_dataset))
+}
+
+fn walk_here(script: &Script<'_>, default_dataset: Option<DatasetRef<'_>>) -> Refs {
     let ast = script.ast;
     let mut w = Walker {
         ast,
