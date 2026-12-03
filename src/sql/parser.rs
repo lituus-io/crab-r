@@ -28,6 +28,16 @@ pub const MAX_DEPTH_FULL: u32 = 128;
 /// The error message when nesting exceeds the limit.
 pub const TOO_DEEP: &str = "nesting too deep";
 
+/// Longest chain (operators in one expression, set operations in one query,
+/// joins in one FROM, summed along a path from root to leaf) a model-written
+/// statement may hold.
+pub const MAX_HEIGHT_STRICT: u32 = 1_024;
+
+/// The same for [`Mode::Full`]. A chain is a tree as deep as it is long, and
+/// the walks over it recurse: past this a statement is refused
+/// ([`TOO_DEEP`]) rather than risk the stack.
+pub const MAX_HEIGHT_FULL: u32 = 4_096;
+
 /// The error message when the speculation budget is spent (bounded work on
 /// adversarial input).
 pub const TOO_COMPLEX: &str = "statement too complex to parse";
@@ -113,9 +123,10 @@ impl Stacks {
 }
 
 /// Retries allowed per statement when a `((...SELECT` run turns out not to
-/// open a query: each retry re-parses a bounded region, so the fuel keeps
-/// the worst case linear in the input.
-const BACKTRACK_FUEL: u32 = 16;
+/// open a query (`((SELECT MAX(x) FROM t) - 1)` spends one): each retry
+/// re-parses a bounded region, so the fuel keeps the worst case linear in
+/// the input.
+const BACKTRACK_FUEL: u32 = 64;
 
 /// A reusable parser.
 #[derive(Debug, Default)]
@@ -170,7 +181,12 @@ impl<'p> Script<'p> {
     /// The clauses of a MERGE statement.
     #[must_use]
     pub fn merge_clauses(&self, s: &Stmt) -> &'p [MergeClause] {
-        &self.clauses[s.clauses.0 as usize..s.clauses.1 as usize]
+        // An UPDATE keeps the range of its SET items in the same field:
+        // only a MERGE's range indexes the clauses.
+        if s.kind != StmtKind::Merge {
+            return &[];
+        }
+        self.clauses.get(s.clauses.0 as usize..s.clauses.1 as usize).unwrap_or(&[])
     }
 
     /// The `SET` items of an `UPDATE` action.
@@ -239,12 +255,16 @@ impl Parser {
             mode,
             pending_gt: false,
             fuel: BACKTRACK_FUEL,
+            height: 0,
+            links: 0,
         };
         let root = p.query()?;
         p.eat_p(Punct::Semi);
         if p.peek() != Tok::Eof {
             return Err(p.err("expected end of statement"));
         }
+        let height = p.height;
+        self.ast.set_height(height);
         Ok(Parsed { src, ast: &self.ast, root })
     }
 
@@ -275,18 +295,25 @@ impl Parser {
             mode,
             pending_gt: false,
             fuel: BACKTRACK_FUEL,
+            height: 0,
+            links: 0,
         };
         loop {
             while p.eat_p(Punct::Semi) {}
             if p.peek() == Tok::Eof {
                 break;
             }
+            // Per statement, as the fuel is documented: a long script is not
+            // refused for the retries its earlier statements spent.
+            p.fuel = BACKTRACK_FUEL;
             let stmt = p.statement(&mut self.clauses, &mut self.sets)?;
             self.stmts.push(stmt);
             if !p.eat_p(Punct::Semi) && p.peek() != Tok::Eof {
                 return Err(p.err("expected ';' between statements"));
             }
         }
+        let height = p.height;
+        self.ast.set_height(height);
         Ok(Script {
             src,
             ast: &self.ast,
@@ -375,6 +402,11 @@ struct P<'a> {
     pending_gt: bool,
     /// Remaining backtracking retries.
     fuel: u32,
+    /// Height of the tallest chain completed since the enclosing chain last
+    /// reset it (see [`P::chain_open`]); after a parse, of the whole tree.
+    height: u32,
+    /// Links of the chain being parsed.
+    links: u32,
 }
 
 /// Move `stack[mark..]` into `pool` as one span.
@@ -827,6 +859,33 @@ impl P<'_> {
         }
     }
 
+    /// Start measuring a chain (operators, set operations, joins): what
+    /// encloses it is set aside, to be given back by [`P::chain_close`].
+    fn chain_open(&mut self) -> (u32, u32) {
+        (std::mem::take(&mut self.height), std::mem::take(&mut self.links))
+    }
+
+    /// One more link of the chain being parsed; refused past the limit, so
+    /// a chain too long to walk is an error here, never a stack overflow in
+    /// what reads the tree.
+    fn link(&mut self) -> Res<()> {
+        self.links += 1;
+        let max = if self.mode == Mode::Strict { MAX_HEIGHT_STRICT } else { MAX_HEIGHT_FULL };
+        if self.links + self.height > max {
+            return Err(ParseError { sp: self.sp(), msg: TOO_DEEP, incomplete: false });
+        }
+        Ok(())
+    }
+
+    /// The chain is complete: its height is its links over the tallest
+    /// chain inside it, and the enclosing chain sees the tallest of its
+    /// operands.
+    fn chain_close(&mut self, (height, links): (u32, u32)) {
+        let own = self.links + self.height;
+        self.links = links;
+        self.height = height.max(own);
+    }
+
     fn enter(&mut self) -> Res<()> {
         self.depth += 1;
         let max = if self.mode == Mode::Strict { MAX_DEPTH_STRICT } else { MAX_DEPTH_FULL };
@@ -970,6 +1029,13 @@ impl P<'_> {
     }
 
     fn set_expr(&mut self) -> Res<Idx<SetExpr>> {
+        let outer = self.chain_open();
+        let left = self.set_chain()?;
+        self.chain_close(outer);
+        Ok(left)
+    }
+
+    fn set_chain(&mut self) -> Res<Idx<SetExpr>> {
         let mut left = self.set_term()?;
         loop {
             let op = match self.peek() {
@@ -979,6 +1045,7 @@ impl P<'_> {
                 _ => break,
             };
             self.bump();
+            self.link()?;
             let all = if self.eat_kw(Kw::All) {
                 true
             } else if self.eat_kw(Kw::Distinct) {
@@ -1214,6 +1281,13 @@ impl P<'_> {
     // ---- FROM ------------------------------------------------------------
 
     fn table_expr(&mut self) -> Res<FromId> {
+        let outer = self.chain_open();
+        let left = self.join_chain()?;
+        self.chain_close(outer);
+        Ok(left)
+    }
+
+    fn join_chain(&mut self) -> Res<FromId> {
         let mut left = self.table_item()?;
         loop {
             let sp = self.sp();
@@ -1234,6 +1308,7 @@ impl P<'_> {
             } else {
                 break;
             };
+            self.link()?;
             let right = self.table_item()?;
             let cond = if matches!(kind, JoinKind::Comma | JoinKind::Cross) {
                 JoinCond::None
@@ -1418,8 +1493,15 @@ impl P<'_> {
         finish(&mut self.st.exprs, mark, &mut self.ast.expr_lists, sp)
     }
 
-    #[allow(clippy::too_many_lines)] // one Pratt loop reads best as a whole
     fn expr_bp(&mut self, min: u8) -> Res<ExprId> {
+        let outer = self.chain_open();
+        let e = self.expr_chain(min)?;
+        self.chain_close(outer);
+        Ok(e)
+    }
+
+    #[allow(clippy::too_many_lines)] // one Pratt loop reads best as a whole
+    fn expr_chain(&mut self, min: u8) -> Res<ExprId> {
         self.enter()?;
         let mut lhs = if self.is_kw(Kw::Not) {
             // NOT sits below comparison in GoogleSQL precedence: it may start
@@ -1435,6 +1517,7 @@ impl P<'_> {
             self.unary()?
         };
         loop {
+            self.link()?;
             let t = self.peek();
             // Comparison-level special forms (binding power 4).
             let not_prefixed = t == Tok::Kw(Kw::Not)
@@ -2419,5 +2502,63 @@ mod statement_tests {
         let e = p.parse_script("CREATE VIEW v AS SELECT FROM", Mode::Full).unwrap_err();
         assert!(e.sp.start > 0);
         assert_eq!(p.parse_script("SELECT 1;;", Mode::Strict).unwrap().stmts.len(), 1);
+    }
+
+    /// 0.5.6: an UPDATE keeps its SET range where a MERGE keeps its clauses;
+    /// asking an UPDATE for its merge clauses sliced out of bounds.
+    #[test]
+    fn only_a_merge_has_merge_clauses() {
+        let mut p = Parser::new();
+        for sql in [
+            "UPDATE t SET a = 1 WHERE TRUE",
+            "UPDATE d.t SET a = 1, b = 2, c = 3 FROM d.s WHERE t.k = s.k",
+            "SELECT 1",
+            "INSERT INTO d.t SELECT 1",
+            "MERGE d.t USING d.s ON t.k = s.k WHEN MATCHED THEN UPDATE SET a = 1; \
+             UPDATE d.t SET a = 1, b = 2, c = 3 WHERE TRUE",
+        ] {
+            let s = p.parse_script(sql, Mode::Full).unwrap();
+            for st in s.stmts {
+                let n = s.merge_clauses(st).len();
+                assert_eq!(n, usize::from(st.kind == StmtKind::Merge), "{sql}");
+            }
+        }
+    }
+
+    /// 0.5.6: the retries of `((SELECT ...) op ...)` were counted over a
+    /// whole script and capped at 16, so ordinary SQL was refused as too
+    /// complex.
+    #[test]
+    fn backtracking_fuel_is_per_statement_and_fits_real_sql() {
+        let mut p = Parser::new();
+        let item = "((SELECT MAX(x) FROM t) - 1)";
+        let wide = format!("SELECT {} FROM t", vec![item; 40].join(", "));
+        assert!(p.parse(&wide, Mode::Full).is_ok());
+        let script = vec![wide.as_str(); 30].join("; ");
+        assert_eq!(p.parse_script(&script, Mode::Full).unwrap().stmts.len(), 30);
+        // Still bounded: past the fuel it is refused, never retried forever.
+        let over = format!("SELECT {} FROM t", vec![item; 200].join(", "));
+        assert_eq!(p.parse(&over, Mode::Full).unwrap_err().msg, TOO_COMPLEX);
+    }
+
+    /// 0.5.6: a flat chain is as deep as it is long; its height is measured
+    /// and bounded.
+    #[test]
+    fn chain_heights_are_measured_and_bounded() {
+        let mut p = Parser::new();
+        let h = |p: &mut Parser, sql: &str| p.parse(sql, Mode::Full).unwrap().ast.height();
+        let flat = h(&mut p, "SELECT a FROM t");
+        let chain = h(&mut p, &format!("SELECT a{} FROM t", " + 1".repeat(100)));
+        assert!((100..110).contains(&(chain - flat)), "{chain} over {flat}");
+        // Side by side is no taller than one.
+        let one = h(&mut p, "SELECT a + 1 + 2 FROM t");
+        let many = h(&mut p, &format!("SELECT {} FROM t", vec!["a + 1 + 2"; 500].join(", ")));
+        assert_eq!(one, many);
+        for (max, mode) in [(MAX_HEIGHT_STRICT, Mode::Strict), (MAX_HEIGHT_FULL, Mode::Full)] {
+            let over = format!("SELECT a{} FROM t", " + 1".repeat(max as usize + 1));
+            assert_eq!(p.parse(&over, mode).unwrap_err().msg, TOO_DEEP);
+            let under = format!("SELECT a{} FROM t", " + 1".repeat(max as usize - 16));
+            assert!(p.parse(&under, mode).is_ok());
+        }
     }
 }

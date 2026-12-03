@@ -288,9 +288,13 @@ impl Binder {
             self.spare_outs.push(b);
         }
         self.cte_count = 0;
-        let mut b = B { p: parsed, cat, opts, s: self };
-        let out = b.query(parsed.root);
-        b.s.bound.output = out;
+        // A tall statement (a long flat chain) is bound on a stack sized
+        // for it: binding recurses along the tree.
+        crate::base::stack::deep(parsed.ast.height(), || {
+            let mut b = B { p: parsed, cat, opts, s: &mut *self };
+            let out = b.query(parsed.root);
+            b.s.bound.output = out;
+        });
         let bound = &mut self.bound;
         bound.tables.sort_unstable();
         bound.tables.dedup();
@@ -928,8 +932,7 @@ impl<'p> B<'_, 'p, '_> {
                     JoinCond::Using(cols) => {
                         for &n in self.ast().names.slice(cols) {
                             let name = self.name_text(n).to_owned();
-                            let hits = self.columns_named(&name);
-                            if hits < 2 {
+                            if !self.two_columns_named(&name) {
                                 self.diag(DiagKind::UsingColumn, n.sp, None);
                             }
                         }
@@ -941,14 +944,17 @@ impl<'p> B<'_, 'p, '_> {
         }
     }
 
-    /// How many relations in the current frame expose a column `name`.
-    fn columns_named(&self, name: &str) -> usize {
+    /// At least two relations in the current frame expose a column `name`
+    /// (what `USING` needs). Stops at the second: counting them all made
+    /// every `USING` cost a lookup per relation joined so far.
+    fn two_columns_named(&self, name: &str) -> bool {
         let d = self.s.depth - 1;
         self.s.frames[d]
             .rels
             .iter()
             .filter(|&&r| !matches!(self.rel_column(r, name), Found::No))
-            .count()
+            .nth(1)
+            .is_some()
     }
 
     #[allow(clippy::too_many_lines)] // path forms (table, CTE, array path) in one place
@@ -1820,6 +1826,34 @@ impl<'p> B<'_, 'p, '_> {
         is_part
     }
 
+    /// Argument `i` of a call to `func` is a date part whatever is in
+    /// scope: only where that function takes one (`DATE_TRUNC(d, MONTH)`,
+    /// `TIMESTAMP_TRUNC(ts, DAY, tz)`, `DATE_DIFF(a, b, DAY)`,
+    /// `LAST_DAY(d, MONTH)`), and never a name in backticks. Anywhere else
+    /// a column called `date`, `year` or `month` is the column
+    /// (`MAX(date)`, `DATE_TRUNC(date, MONTH)`, `FORMAT_DATE('%Y', date)`),
+    /// and a name that is no column still resolves as a part.
+    fn part_arg(&mut self, func: &str, i: usize, a: ExprId) -> bool {
+        if matches!(self.ast().exprs[a], Expr::Ident(n) if n.quoted) {
+            return false;
+        }
+        let ends = |suffix: &str| {
+            func.len() >= suffix.len()
+                && func.as_bytes()[func.len() - suffix.len()..]
+                    .eq_ignore_ascii_case(suffix.as_bytes())
+        };
+        let at = if ends("_DIFF") {
+            2
+        } else if ends("_TRUNC") || func.eq_ignore_ascii_case("LAST_DAY") {
+            1
+        } else {
+            // A `WEEK(MONDAY)` is a part wherever it stands: no column is
+            // called like a function.
+            return matches!(self.ast().exprs[a], Expr::Call(_)) && self.date_part(a);
+        };
+        i == at && self.date_part(a)
+    }
+
     fn call(&mut self, e: ExprId, c: Idx<Call>, ctx: Ctx) -> Ty {
         let call = self.ast().calls[c];
         let name = self.call_name(call);
@@ -1836,8 +1870,8 @@ impl<'p> B<'_, 'p, '_> {
                 let sug = suggest(&name.to_ascii_uppercase(), funcs::NAMES.iter().copied());
                 self.diag(DiagKind::UnknownFunction, name_sp, sug);
             }
-            for a in args {
-                if !self.date_part(a.e) {
+            for (i, a) in args.iter().enumerate() {
+                if !self.part_arg(&name, i, a.e) {
                     self.expr(a.e, ctx);
                 }
             }
@@ -1886,14 +1920,14 @@ impl<'p> B<'_, 'p, '_> {
         };
         self.s.tmp_tys.clear();
         let mut tys: Vec<Ty> = std::mem::take(&mut self.s.tmp_tys);
-        for a in args {
+        for (i, a) in args.iter().enumerate() {
             let t = if matches!(self.ast().exprs[a.e], Expr::Star) {
                 if f.name != "COUNT" {
                     let sp = self.expr_sp(a.e);
                     self.diag(DiagKind::StarNotAllowed, sp, None);
                 }
                 Ty::UNKNOWN
-            } else if self.date_part(a.e) {
+            } else if self.part_arg(&name, i, a.e) {
                 Ty::UNKNOWN
             } else {
                 self.expr(a.e, arg_ctx)

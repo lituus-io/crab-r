@@ -181,7 +181,7 @@ const LIST_PRICES: [(&str, Price); 5] = [
 pub enum PriceFrom {
     /// `--price-input-usd-per-mtok` / `--price-output-usd-per-mtok`.
     Flags,
-    /// The public list price of the named model ([`LIST_PRICES`]).
+    /// The public list price of the named model (`LIST_PRICES`).
     ListPrice,
 }
 
@@ -610,6 +610,11 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
             }
             "--budget-usd" => {
                 a.budget_usd = val(&flag)?.parse().map_err(|_| "--budget-usd: a number")?;
+                // `NaN` and a negative number became a budget of nothing
+                // without a word.
+                if a.budget_usd.is_nan() || a.budget_usd < 0.0 {
+                    return Err("--budget-usd: a number, zero or more".into());
+                }
             }
             "--out" => a.out = Some(val(&flag)?),
             "--store" => a.store = Some(val(&flag)?),
@@ -1272,6 +1277,19 @@ mod tests {
     }
 
     const BASE: [&str; 4] = ["--openai-url", "https://gw.example/v1", "--openai-model", "gpt-4o"];
+
+    /// 0.5.6: `NaN` and negatives were taken, as a budget of zero.
+    #[test]
+    fn a_budget_is_a_number_zero_or_more() {
+        for bad in ["NaN", "nan", "-1", "-0.5", "-inf", "five", ""] {
+            let e = parse_of(&["--budget-usd", bad]).unwrap_err();
+            assert!(e.contains("--budget-usd"), "{bad}: {e}");
+        }
+        for (ok, usd) in [("0", 0.0), ("2.5", 2.5), ("1e3", 1000.0), ("inf", f64::INFINITY)] {
+            let got = parse_of(&["--budget-usd", ok]).unwrap().budget_usd;
+            assert_eq!(got.to_bits(), f64::to_bits(usd), "{ok}");
+        }
+    }
 
     #[test]
     fn without_openai_url_the_model_is_vertex() {

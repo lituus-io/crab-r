@@ -755,6 +755,43 @@ fn consumers_outside_the_datasets_are_reported_and_imaged() {
     assert_eq!(snap.node(dash).unwrap().title, Some("amt"));
 }
 
+/// Regression (0.5.6): an edge set is replaced whole, and a consumer was
+/// staged once per described column, so it kept only the last one it reads.
+#[test]
+fn a_consumer_of_two_described_columns_keeps_both() {
+    let mut cfg = DescribeConfig::new(vec!["lab.stg".into()], "US", "lab");
+    cfg.downstream = true;
+    let wh = Wh::default();
+    let lin = Lineage(RefCell::new(vec![]));
+    let mut r = block_on(describe_discovered(&model(), &wh, &lin, &cfg, discovery(&wh)));
+    let t = &mut r.tables[0];
+    let dash = t.columns.iter().find(|c| c.column == "amount_usd").unwrap().consumers.clone();
+    let other = t.columns.iter().position(|c| c.column != "amount_usd").unwrap();
+    let other_name = t.columns[other].column.clone();
+    t.columns[other].consumers = dash;
+    let dir = tempfile_dir("consumers_two");
+    let store = graph_r::Store::create(&dir, graph_r::Config::default()).unwrap();
+    let key = |c: &str| {
+        graph_r::UrlKey::of(crab_r::base::key::UriBuf::new().column("lab", "stg", "orders", c))
+    };
+    let dash =
+        graph_r::UrlKey::of(crab_r::base::key::UriBuf::new().column("other", "bi", "dash", "amt"));
+    // Twice: the second save builds on what the first recorded.
+    for now in [1_000, 2_000] {
+        state::save(&store, &r, now).unwrap();
+        let snap = store.snapshot();
+        for c in ["amount_usd", other_name.as_str()] {
+            let mut feeds = Vec::new();
+            snap.in_edges(key(c), |src, t, _, _| {
+                if t == graph_r::EdgeType::Derives {
+                    feeds.push(src);
+                }
+            });
+            assert_eq!(feeds, vec![dash], "{c} at {now}");
+        }
+    }
+}
+
 fn names(v: &[crab_r::lineage::Column]) -> Vec<String> {
     v.iter().map(ToString::to_string).collect()
 }
@@ -812,7 +849,8 @@ fn a_query_alone_is_described_from_its_sources_at_no_warehouse_cost() {
     let runs = wh.runs.borrow();
     assert!(runs.iter().all(|q| !q.contains("INFORMATION_SCHEMA")), "{runs:?}");
     assert!(
-        runs.iter().any(|q| q.contains(&format!("FROM ({sql})"))),
+        // On lines of its own, so a comment ending it cannot take the `)`.
+        runs.iter().any(|q| q.contains(&format!("FROM (\n{sql}\n)"))),
         "the check ran over the query: {runs:?}"
     );
 }

@@ -4,6 +4,152 @@ All notable changes to crab-r are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning is
 [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## 0.5.6
+
+Fixes from a review of 0.5.5, three of them reproduced as crashes or wrong
+answers before they were fixed, with the performance work that went with
+them and the sibling releases. No public item is removed; one behaviour
+changes on purpose (the guard refuses more). Stores and images read as they
+are.
+
+### Security
+
+- **The read-only guard refuses a quoted routine name.** ``SELECT
+  `other-project.ds.fn`(1)`` reached BigQuery: the whole path is one quoted
+  name, which the guard read as a built-in function. A persistent function
+  can wrap a read of any table, and a remote one sends its arguments out.
+  No built-in needs backticks, so a call whose name has a quoted part is
+  refused (`refused_by_guard`); `fuzz_guard` checks that none is accepted.
+- **Warehouse text is one bounded line of evidence.** A column's minimum,
+  maximum and top values, an existing table description, a check's result
+  cells and a warehouse error went into the draft and judge prompts as they
+  were: a cell holding a line break could write a line of its own there
+  (`#3 -> HOLDS [tests existing]`), and a megabyte cell was sent whole,
+  twice a round. Each is now one line, cut at 120 characters (300 for an
+  error, 1,024 for a description).
+- **A judge cannot audit with a claim of its own.** A follow-up check that
+  said `"tests_existing": true` was believed, so a judge could flag, and
+  with `--apply --correct` replace, a description on a claim that was never
+  quoted from it. Only a draft's quoted statement is an audit.
+- **Python: the `sql=` file is private and always removed.** It was written
+  with default permissions under a guessable name, and stayed behind when
+  an option was invalid and on every `describe_offline` call. It is created
+  new, owner-only, and removed on every path.
+- Lockfiles: url 2.5.9 (RUSTSEC-2026-0592) and rustix 1.1.6
+  (RUSTSEC-2026-0486) in all three, which the weekly audit had been failing
+  on since 23 November.
+
+### Fixed
+
+- **A long flat chain no longer overflows the stack.** `a OR b OR ...`,
+  `x + 1 + 1 ...`, `SELECT ... UNION ALL SELECT ...` and `t JOIN u JOIN v`
+  are trees as deep as they are long, and binding, fingerprinting, lineage
+  and emitting recurse along them. On a 2 MiB thread (any spawned thread,
+  any async worker, the Python binding) an unoptimised build aborted
+  between 500 and 600 terms and an optimised one between 1,500 and 2,000:
+  the whole process, with nothing to catch. The parser now measures the
+  height of what it parses (`Ast::height`); a tall statement is walked on a
+  stack sized for it (`base::stack::deep`), and one past 4,096 links
+  (1,024 for model-written SQL) is a parse error, `nesting too deep`.
+  Statements of ordinary height run where they did, at no cost.
+- **A consumer of two described columns keeps both.** With `--downstream`,
+  a column outside the described tables that reads two of them was recorded
+  once per column, each record replacing the last: it kept one edge, and
+  lost the weights and exact-copy marks it had. Consumers are gathered over
+  the whole save and recorded once.
+- **Checks answer for themselves.**
+  - Aggregates were merged ignoring letter case and with whitespace
+    collapsed, inside string literals too: a check on `'y'` was given the
+    count for `'Y'`, and `'a  b'` was sent as `'a b'`. Text with a literal
+    is compared exactly and sent as written.
+  - When the first aggregate of a table failed at run time, every other
+    check of that table was reported `NULL`.
+  - A check disputed in one round stayed disputed after the judge agreed in
+    the next, and its warning was repeated each round.
+  - `--sql FILE` ending in `;` or a `--` comment broke every check of the
+    query (`FROM (SELECT ...;)`).
+- **A column named like a date part is the column.** `MAX(date)`,
+  `SUM(year)`, `DATE_TRUNC(date, MONTH)`, `FORMAT_DATE('%Y', date)` bound
+  the name as a date part before looking for a column: no lineage, no type,
+  no grouping check, and a false "partition filter required" on a table
+  partitioned by `date`. A name is a date part only where the function
+  takes one.
+- **Canonical SQL keeps what a name navigates.** `s.x` through a CTE or a
+  subquery was written `s`; `c.s.x` as `t1.sc.s.x`; `j.a` into a JSON column
+  as `j`; `u.a.b` on a table the catalog does not hold as `t0.b`.
+- **Fingerprints tell more queries apart.** `j.a` and `j.b`, `s.x` and `s.y`
+  below a derived column, `FROM a` and `FROM b` for two CTEs, and two
+  tables the catalog does not hold, each had one fingerprint, and the
+  engine runs one candidate per fingerprint. Fingerprints of statements
+  that read a CTE or an uncatalogued table change; the rest do not.
+- **Throttles are not refusals.** BigQuery sends `rateLimitExceeded` as
+  403: it was reported `no_access` and never retried. It is now the 429 it
+  means. `quotaExceeded`, `resourcesExceeded` and `responseTooLarge` are no
+  longer "access denied" or "invalid SQL" (which sent them to the SQL
+  repair loop).
+- SQL: `r'\\'` (a raw string ending in a backslash pair) was read as
+  unterminated; string escapes `\xHH`, `\uHHHH`, `\UHHHHHHHH`, `\ooo`,
+  `\a \b \f \v` decoded to the letter after the backslash;
+  `Script::merge_clauses` on an `UPDATE` sliced out of bounds; the
+  backtracking budget was counted over a whole script and spent by sixteen
+  `((SELECT ...) - 1)`, now per statement and 64.
+- `Date::add_months` overflowed on a count near `i32::MAX` before its own
+  check; a nested `FLOAT64` that is no number was written bare (`[NaN]`,
+  not JSON); an OpenAI-compatible stream with `"error": null` in every
+  chunk was taken as failed; `--budget-usd NaN` or a negative number was
+  taken as zero.
+- A describe-run's writer SQL budget was taken in characters and counted in
+  bytes: with non-ASCII SQL it underflowed (a panic in an unoptimised
+  build, every writer's SQL in the prompt otherwise).
+
+### Performance
+
+- A `USING` join looked its column up in every relation joined so far, to
+  count them, where it needs two: binding 2,000 joins went from 105 ms to
+  1.8 ms.
+- A fingerprint counted the earlier scans of a table once per reference:
+  now once per statement. 2,000 `UNION ALL` branches, 8.1 ms to 0.9 ms;
+  2,000 joined tables, 4.2 ms to 1.2 ms. Names are lowered and hashed a
+  block at a time, with the same digest.
+- A project-wide describe run asked "is this table in scope" by scanning
+  the list, for each table, read and producer, and a save scanned every
+  table once per dataset: both are one pass and a set.
+- `benches/tall_bench.rs` measures every walk at 250 and 2,000 links, and
+  `bind_bench` times the fingerprint and the canonical text apart.
+- On ordinary statements (the `candidate` bench, old and new binaries run
+  in turn): parse and bind are within 1%; fingerprint with canonical text
+  costs about 5% more (32.5 to 34.3 µs for eight statements), which is the
+  field paths and CTE identities now hashed and written.
+
+### Python
+
+- The four `*_async` functions are stubbed as returning an awaitable, not
+  as coroutines: they start when called and need a running loop, which the
+  stubs now say.
+- `bq_id`, `bq_path` and `dotted` take their argument as `name=`, as the
+  stubs always said.
+- Built on PyO3 0.30.
+
+### Dependencies, build and CI
+
+- uu-graph-r 0.6.2, uu-link-r 0.4.6, uu-objstore-r 0.4.3. crab-r uses
+  link-r's scoring only, so link-r's refresh and redirect changes do not
+  reach it. graph-r 0.6.2 reports damage in the middle of a store's log
+  instead of cutting the log there; a describe store is a cache, so crab-r
+  regenerates it as it does any damaged store.
+- Development: criterion 0.8, proptest 1.12.
+- CI checks all three lockfiles against the pinned siblings and builds the
+  wheel and the fuzz targets `--locked`; the binding's lockfile, which the
+  wheels are built from, was not checked. Jobs have timeouts, and a newer
+  push to a pull request replaces the run in flight.
+- A release publishes to crates.io only after the wheels and the sdist
+  build and pass their smoke tests.
+- The sibling checkout sends its token in a header for the clone alone,
+  instead of leaving it in each sibling's `.git/config`.
+- actions/checkout v5 and actions/setup-python v6 (Node 24).
+- A fuzz target, `fuzz_tall`, over long and nested chains through every
+  walk.
+
 ## 0.5.5
 
 - **Fix: `search_catalog` answered nothing where matches were visible.** It

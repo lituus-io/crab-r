@@ -2,6 +2,7 @@
 # Copyright: lituus-io, all rights reserved
 """Generative technical metadata for BigQuery (the `crab-describe` command)."""
 
+from collections.abc import Awaitable
 from typing import Any
 
 __version__: str
@@ -98,9 +99,10 @@ def table_meta(tables: list[str], include_view_sql: bool = False, omit_columns: 
     2,000 columns, 15 levels deep, 1,000-character descriptions. Never raises for a table; nothing is retried on a 4xx.
     """
 
-async def table_meta_async(tables: list[str], include_view_sql: bool = False, omit_columns: list[str] | None = None,
-                           access_token: str | None = None, metadata_server: bool = False) -> list[dict[str, Any]]:
-    """`table_meta` as an awaitable on the shared runtime; cancelling it cancels the requests."""
+def table_meta_async(tables: list[str], include_view_sql: bool = False, omit_columns: list[str] | None = None,
+                           access_token: str | None = None, metadata_server: bool = False) -> Awaitable[list[dict[str, Any]]]:
+    """`table_meta` as an awaitable on the shared runtime, started when called (call it inside a running event loop and
+    `await` what it returns; it is a future, not a coroutine); cancelling it cancels the requests."""
 
 def query(sql: str, project: str, location: str | None = None, access_token: str | None = None,
           metadata_server: bool = False, graph_datasets: list[str] | tuple[str, ...] = ("ops", "infra"),
@@ -118,11 +120,12 @@ def query(sql: str, project: str, location: str | None = None, access_token: str
     ValueError for invalid arguments.
     """
 
-async def query_async(sql: str, project: str, location: str | None = None, access_token: str | None = None,
+def query_async(sql: str, project: str, location: str | None = None, access_token: str | None = None,
                       metadata_server: bool = False, graph_datasets: list[str] | tuple[str, ...] = ("ops", "infra"),
                       max_bytes_billed: int = 1 << 30, timeout_ms: int = 30_000, max_rows: int = 1_000,
-                      budget_tokens: int | None = None) -> QueryRows:
-    """`query` as an awaitable on the shared runtime; cancelling it cancels the request."""
+                      budget_tokens: int | None = None) -> Awaitable[QueryRows]:
+    """`query` as an awaitable on the shared runtime, started when called (call it inside a running event loop and
+    `await` what it returns; it is a future, not a coroutine); cancelling it cancels the request."""
 
 class SearchError(CrabError):
     """A `search_catalog` failed. The text never holds the token or the catalog's response."""
@@ -153,9 +156,10 @@ def search_catalog(query: str, project: str, limit: int = 20, access_token: str 
     `metadata_server=True`. Raises SearchError otherwise.
     """
 
-async def search_catalog_async(query: str, project: str, limit: int = 20, access_token: str | None = None,
-                               metadata_server: bool = False, timeout_ms: int = 10_000) -> CatalogEntries:
-    """`search_catalog` as an awaitable on the shared runtime; cancelling it cancels the request."""
+def search_catalog_async(query: str, project: str, limit: int = 20, access_token: str | None = None,
+                               metadata_server: bool = False, timeout_ms: int = 10_000) -> Awaitable[CatalogEntries]:
+    """`search_catalog` as an awaitable on the shared runtime, started when called (call it inside a running event loop and
+    `await` what it returns; it is a future, not a coroutine); cancelling it cancels the request."""
 
 def describe_offline(store: str | None, catalog_metadata: list[dict[str, Any]] | str, **options: Any) -> dict[str, Any]:
     """Draft descriptions for the tables of `catalog_metadata` (what `table_meta` returned) with no Google client.
@@ -166,9 +170,10 @@ def describe_offline(store: str | None, catalog_metadata: list[dict[str, Any]] |
     anywhere else. Returns the report; raises ValueError for invalid options, CrabError when the run fails.
     """
 
-async def describe_offline_async(store: str | None, catalog_metadata: list[dict[str, Any]] | str,
-                                 **options: Any) -> dict[str, Any]:
-    """`describe_offline` as an awaitable on the shared runtime; cancelling it cancels the model's requests."""
+def describe_offline_async(store: str | None, catalog_metadata: list[dict[str, Any]] | str,
+                                 **options: Any) -> Awaitable[dict[str, Any]]:
+    """`describe_offline` as an awaitable on the shared runtime, started when called (call it inside a running event loop and
+    `await` what it returns; it is a future, not a coroutine); cancelling it cancels the model's requests."""
 
 def jobs_projection_sql(jobs_project: str, region: str, lookback_days: int = 180) -> str:
     """The one INFORMATION_SCHEMA.JOBS projection: the SQL the `ops.observed_lineage` and `ops.runs` views are

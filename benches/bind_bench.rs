@@ -112,6 +112,27 @@ fn bench(c: &mut Criterion) {
             }
         });
     });
+    // The two walks apart, so that a change in either shows as itself.
+    g.bench_function("parse+bind+fingerprint", |b| {
+        b.iter(|| {
+            for q in QUERIES {
+                let parsed = parser.parse(black_box(q), Mode::Strict).unwrap();
+                let bound = binder.bind(&parsed, &cat, opts);
+                black_box(fingerprint(&parsed, bound, &cat));
+            }
+        });
+    });
+    g.bench_function("parse+bind+canonical", |b| {
+        b.iter(|| {
+            for q in QUERIES {
+                let parsed = parser.parse(black_box(q), Mode::Strict).unwrap();
+                let bound = binder.bind(&parsed, &cat, opts);
+                out.clear();
+                emit_canonical(&parsed, bound, &cat, &mut out);
+                black_box(out.len());
+            }
+        });
+    });
     g.finish();
 }
 

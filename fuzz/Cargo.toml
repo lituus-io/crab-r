@@ -137,3 +137,10 @@ path = "fuzz_targets/fuzz_search.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_tall"
+path = "fuzz_targets/fuzz_tall.rs"
+test = false
+doc = false
+bench = false

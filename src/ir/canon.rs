@@ -28,8 +28,10 @@ use std::fmt::Write as _;
 
 /// Canonical execution SQL for a bound statement, appended to `out`.
 pub fn emit_canonical(p: &Parsed<'_>, b: &Bound, cat: &Catalog, out: &mut String) {
-    let mut h = Canon { p, b, cat };
-    emit_with(p, &mut h, out);
+    crate::base::stack::deep(p.ast.height(), || {
+        let mut h = Canon { p, b, cat };
+        emit_with(p, &mut h, out);
+    });
 }
 
 /// Canonical execution SQL as a new string.
@@ -74,6 +76,40 @@ impl Canon<'_, '_> {
     fn quote_path(out: &mut String, path: &str) {
         crate::sql::emit::push_path(out, path);
     }
+
+    fn rel_name(&self, rel: u32) -> Option<&str> {
+        self.b.rels.get(rel as usize)?.name.map(|n| n.sp.text(self.p.src))
+    }
+
+    /// What the dotted name `e` navigates below the thing it resolved to
+    /// (spelled `covered`, in relation `rel`): `.x` of `s.x` under a derived
+    /// column `s`, `.a` of `j.a` into a JSON column. Kept as written.
+    fn below(&self, e: ExprId, rel: u32, covered: &str, out: &mut String) {
+        // A plain name navigates nothing: the common case.
+        if !matches!(self.p.ast.exprs[e], Expr::Field { .. }) {
+            return;
+        }
+        let (src, rel_name) = (self.p.src, self.rel_name(rel));
+        crate::ir::walk::with_chain_names(self.p.ast, e, |names| {
+            let from = crate::ir::walk::uncovered(src, names, rel_name, covered);
+            for n in &names[from..] {
+                out.push('.');
+                Self::push_name(out, n.sp.text(src));
+            }
+        });
+    }
+
+    /// One name of a path: quoted when it must be, whole (a quoted name may
+    /// hold a dot of its own).
+    fn push_name(out: &mut String, name: &str) {
+        if crate::sql::emit::needs_quotes(name) || name.contains('.') {
+            out.push('`');
+            out.extend(name.chars().filter(|&c| c != '`'));
+            out.push('`');
+        } else {
+            out.push_str(name);
+        }
+    }
 }
 
 impl Hooks for Canon<'_, '_> {
@@ -86,6 +122,7 @@ impl Hooks for Canon<'_, '_> {
                 Self::alias(out, rel);
                 out.push('.');
                 Self::quote_path(out, c.path);
+                self.below(e, rel, c.path, out);
                 true
             }
             Ref::Derived { rel, index } if is_name => {
@@ -99,18 +136,8 @@ impl Hooks for Canon<'_, '_> {
                 Self::alias(out, rel);
                 out.push('.');
                 Self::quote_path(out, name);
-                if let Expr::Field { .. } = node {
-                    // Nested navigation below a derived column.
-                    let mut depth = 0;
-                    let mut cur = e;
-                    while let Expr::Field { base, .. } = self.p.ast.exprs[cur] {
-                        depth += 1;
-                        cur = base;
-                    }
-                    if depth > 1 {
-                        return false;
-                    }
-                }
+                // Nested navigation below a derived column.
+                self.below(e, rel, name, out);
                 true
             }
             Ref::Element { rel } if is_name => {
@@ -121,14 +148,20 @@ impl Hooks for Canon<'_, '_> {
                 true
             }
             Ref::Opaque { rel } if is_name => {
-                Self::alias(out, rel);
-                out.push('.');
-                let name = match node {
-                    Expr::Ident(n) | Expr::Field { field: n, .. } => n.sp.text(self.p.src),
-                    _ => return false,
-                };
-                Self::quote_path(out, name);
-                true
+                // Every name of the path, less the relation's own when it
+                // qualifies it: `u.a.b` is `t0.a.b`, never `t0.b`.
+                let (src, rel_name) = (self.p.src, self.rel_name(rel));
+                crate::ir::walk::with_chain_names(self.p.ast, e, |names| {
+                    let text = |n: &crate::sql::ast::Name| n.sp.text(src);
+                    let qualified = names.len() > 1
+                        && rel_name.is_some_and(|r| text(&names[0]).eq_ignore_ascii_case(r));
+                    Self::alias(out, rel);
+                    for n in &names[usize::from(qualified)..] {
+                        out.push('.');
+                        Self::push_name(out, text(n));
+                    }
+                })
+                .is_some()
             }
             Ref::Rel { rel } if matches!(node, Expr::Ident(_)) => {
                 Self::alias(out, rel);

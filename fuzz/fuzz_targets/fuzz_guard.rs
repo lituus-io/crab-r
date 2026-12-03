@@ -18,7 +18,7 @@ use libfuzzer_sys::fuzz_target;
 
 /// Fragments the fuzzer splices between its own bytes, so tricks are
 /// reached quickly.
-const PIECES: [&str; 16] = [
+const PIECES: [&str; 20] = [
     "SELECT * FROM ",
     "ops.runs",
     "`p.mart.orders`",
@@ -35,13 +35,17 @@ const PIECES: [&str; 16] = [
     "`ops`.`runs`",
     "secret.t",
     "r, r.items",
+    "SELECT `p.d.fn`(1)",
+    "`d.fn`(x)",
+    "SAFE.PARSE_JSON(x)",
+    "`NET`.HOST(",
 ];
 
 fuzz_target!(|data: &[u8]| {
     let mut sql = String::new();
     for chunk in data.chunks(4) {
         match chunk[0] {
-            b if b < 16 => sql.push_str(PIECES[b as usize]),
+            b if b < 20 => sql.push_str(PIECES[b as usize]),
             _ => sql.push_str(&String::from_utf8_lossy(chunk)),
         }
     }
@@ -53,6 +57,12 @@ fuzz_target!(|data: &[u8]| {
     let mut p = Parser::new();
     let script = p.parse_script(&sql, Mode::Full).expect("accepted text parses");
     assert_eq!(script.stmts.len(), 1, "accepted more than one statement: {sql:?}");
+    // A quoted function name may hold a routine path: none is accepted.
+    for (_, c) in script.ast.calls.iter() {
+        for n in script.ast.names.slice(c.name) {
+            assert!(!n.quoted, "accepted a quoted routine: {sql:?}");
+        }
+    }
     let refs = walk_script(&script, None);
     assert!(refs.complete);
     for r in &refs.tables {

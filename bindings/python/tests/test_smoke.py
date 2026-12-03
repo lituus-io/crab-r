@@ -161,3 +161,45 @@ def test_prune_removes_what_is_older_than_the_ttl(tmp_path):
     assert crab_r.prune(store, 30) == {
         "tables": 0, "columns": 0, "regenerated": True, "regenerate_pending": False}
     assert crab_r.regenerate_needed(store) is False
+
+
+def _sql_files():
+    import os
+    import tempfile
+
+    prefix = f"crab-r-{os.getpid()}-"
+    return sorted(p for p in os.listdir(tempfile.gettempdir()) if p.startswith(prefix) and p.endswith(".sql"))
+
+
+def test_the_sql_file_is_removed_on_every_path(tmp_path):
+    """Regression (0.5.6): `sql=` travels in a temporary file, which an
+    invalid option, or any offline call, left behind."""
+    before = _sql_files()
+    with pytest.raises(ValueError, match="unknown argument"):
+        crab_r.describe(sql="SELECT 1 AS x", no_such_option=1)
+    with pytest.raises(ValueError):
+        crab_r.describe(sql="SELECT 1 AS x", upstream="many")
+    with pytest.raises((ValueError, crab_r.CrabError)):
+        crab_r.describe_offline(str(tmp_path / "store"), "[]", sql="SELECT 1 AS x")
+    assert _sql_files() == before
+
+
+def test_name_functions_take_their_argument_by_name():
+    """Regression (0.5.6): the stubs said `name`, the functions `s`."""
+    assert crab_r.dotted(name="bq://P/d/t#c") == crab_r.dotted("bq://P/d/t#c")
+    assert crab_r.bq_id(name="p.d.t.c") == crab_r.bq_id("p.d.t.c")
+    assert crab_r.bq_path(name="p.d.t.c") == crab_r.bq_path("p.d.t.c")
+
+
+def test_awaitables_start_in_a_running_loop():
+    """What an `_async` function returns is awaited inside a running loop
+    (the stubs say an awaitable, not a coroutine)."""
+    import asyncio
+
+    async def main():
+        pending = crab_r.table_meta_async(["p.d.t"], access_token="")
+        assert not asyncio.iscoroutine(pending)
+        return await pending
+
+    out = asyncio.run(main())
+    assert isinstance(out, list) and len(out) == 1

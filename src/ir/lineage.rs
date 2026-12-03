@@ -83,6 +83,10 @@ pub struct ColumnLineage {
 /// Lineage of every output column of a bound query.
 #[must_use]
 pub fn lineage(p: &Parsed<'_>, b: &Bound, cat: &crate::catalog::Catalog) -> Vec<ColumnLineage> {
+    crate::base::stack::deep(p.ast.height(), || lineage_here(p, b, cat))
+}
+
+fn lineage_here(p: &Parsed<'_>, b: &Bound, cat: &crate::catalog::Catalog) -> Vec<ColumnLineage> {
     let w = Walker::new(p, b, cat);
     (b.output.0..b.output.1)
         .enumerate()
@@ -116,6 +120,10 @@ pub fn lineage(p: &Parsed<'_>, b: &Bound, cat: &crate::catalog::Catalog) -> Vec<
 /// value — the edges impact analysis needs besides value lineage.
 #[must_use]
 pub fn conditions(p: &Parsed<'_>, b: &Bound, cat: &crate::catalog::Catalog) -> Vec<ColId> {
+    crate::base::stack::deep(p.ast.height(), || conditions_here(p, b, cat))
+}
+
+fn conditions_here(p: &Parsed<'_>, b: &Bound, cat: &crate::catalog::Catalog) -> Vec<ColId> {
     use crate::sql::ast::{GroupBy, GroupItem, JoinCond};
     let w = Walker::new(p, b, cat);
     let ast = p.ast;

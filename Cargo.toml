@@ -8,7 +8,7 @@
 
 [package]
 name = "uu-crab-r"
-version = "0.5.5"
+version = "0.5.6"
 edition = "2021"
 rust-version = "1.89"
 license = "AGPL-3.0-or-later"
@@ -52,15 +52,15 @@ testing = ["http", "objstore-r/testing"]
 features = ["cli", "openai"]
 
 [dependencies]
-graph-r = { package = "uu-graph-r", path = "../graph-r", version = "0.6.1", default-features = false, features = ["store"] }
-link-r = { package = "uu-link-r", path = "../link-r", version = "0.4.5", default-features = false }
-objstore-r = { package = "uu-objstore-r", path = "../objstore-r", version = "0.4.2" }
+graph-r = { package = "uu-graph-r", path = "../graph-r", version = "0.6.2", default-features = false, features = ["store"] }
+link-r = { package = "uu-link-r", path = "../link-r", version = "0.4.6", default-features = false }
+objstore-r = { package = "uu-objstore-r", path = "../objstore-r", version = "0.4.3" }
 
 [dev-dependencies]
-proptest = "1.5"
-criterion = { version = "0.5", default-features = false }
+proptest = "1.12"
+criterion = { version = "0.8", default-features = false }
 # Live tests only: reqwest (inside objstore-r's `http`) needs a tokio reactor.
-tokio = { version = "1.40", default-features = false, features = ["rt", "macros", "time"] }
+tokio = { version = "1.54", default-features = false, features = ["rt", "macros", "time"] }
 
 [[test]]
 name = "baseline_live"
@@ -112,3 +112,7 @@ strip = true
 inherits = "release"
 lto = "fat"
 debug = true
+
+[[bench]]
+name = "tall_bench"
+harness = false

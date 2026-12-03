@@ -3,7 +3,7 @@
 
 [package]
 name = "crab-r-python"
-version = "0.5.5"
+version = "0.5.6"
 edition = "2021"
 rust-version = "1.89"
 license = "AGPL-3.0-or-later"
@@ -16,7 +16,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 # abi3-py312: one wheel per platform serves every Python from 3.12 up.
-pyo3 = { version = "0.29", features = ["extension-module", "abi3-py312"] }
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py312"] }
 # The command's library form: the same options, run and lookups as the
 # `crab-describe` binary, so the two never drift.
 # Aliased to `crab` because this crate's own lib is `crab_r` (the module).
@@ -25,9 +25,9 @@ objstore-r = { package = "uu-objstore-r", path = "../../../objstore-r", features
 graph-r = { package = "uu-graph-r", path = "../../../graph-r", default-features = false, features = ["store"] }
 # The one process-wide runtime every call shares (already in the tree
 # through objstore-r's HTTP stack; this names its multi-thread scheduler).
-tokio = { version = "1.40", default-features = false, features = ["rt-multi-thread", "sync"] }
+tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "sync"] }
 # Awaitables on that runtime; cancelling the Python future drops the Rust one.
-pyo3-async-runtimes = { version = "0.29", features = ["tokio-runtime"] }
+pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }
 
 [features]
 # Test seams: `_set_test_origin` sends queries to a loopback stub.

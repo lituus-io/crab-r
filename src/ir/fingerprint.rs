@@ -20,8 +20,9 @@
 //! type, grouping queries that differ only in constants (the unit Part 2
 //! clusters query logs by).
 
+use crate::base::stack::deep;
 use crate::catalog::{Catalog, TableId};
-use crate::ir::bind::{Bound, Ref};
+use crate::ir::bind::{Bound, FromBind, Ref};
 use crate::sql::ast::Bound as FrameBound;
 use crate::sql::ast::*;
 use crate::sql::Parsed;
@@ -32,19 +33,19 @@ const SEED_TEMPLATE: u64 = 0x7E57_1A7E;
 /// Meaning-level fingerprint of a bound statement.
 #[must_use]
 pub fn fingerprint(p: &Parsed<'_>, b: &Bound, cat: &Catalog) -> u128 {
-    Fp { p, b, cat: Some(cat), template: false }.statement(0)
+    deep(p.ast.height(), || Fp::new(p, b, Some(cat), false).statement(0))
 }
 
 /// Like [`fingerprint`], with literal values replaced by their type.
 #[must_use]
 pub fn template_fingerprint(p: &Parsed<'_>, b: &Bound, cat: &Catalog) -> u128 {
-    Fp { p, b, cat: Some(cat), template: true }.statement(SEED_TEMPLATE)
+    deep(p.ast.height(), || Fp::new(p, b, Some(cat), true).statement(SEED_TEMPLATE))
 }
 
 /// 64-bit canonical hash of one expression (used for GROUP BY matching).
 #[must_use]
 pub fn expr_hash(p: &Parsed<'_>, b: &Bound, e: ExprId) -> u64 {
-    Fp { p, b, cat: None, template: false }.expr(e)
+    Fp::new(p, b, None, false).expr(e)
 }
 
 struct Fp<'a, 'p> {
@@ -52,6 +53,10 @@ struct Fp<'a, 'p> {
     b: &'a Bound,
     cat: Option<&'a Catalog>,
     template: bool,
+    /// For each range variable, how many before it scan the same table:
+    /// what keeps the sides of a self-join apart. Counted once, when first
+    /// asked for, not per reference.
+    occurrence: std::cell::OnceCell<Vec<u32>>,
 }
 
 fn mix(tag: u64, parts: &[u64]) -> u64 {
@@ -66,17 +71,57 @@ fn text_hash(s: &str) -> u64 {
     graph_r::hash::xxh3_64(s.as_bytes())
 }
 
+/// The hash of `s` in ASCII lower case: the same digest whatever the size
+/// of the pieces it is fed in, so a name is lowered into a buffer on the
+/// stack and hashed a block at a time, not a byte at a time.
 fn lower_hash(s: &str) -> u64 {
     let mut h = Hasher::new();
-    for b in s.bytes() {
-        h.update(&[b.to_ascii_lowercase()]);
+    let mut buf = [0u8; 64];
+    for chunk in s.as_bytes().chunks(buf.len()) {
+        let lowered = &mut buf[..chunk.len()];
+        lowered.copy_from_slice(chunk);
+        lowered.make_ascii_lowercase();
+        h.update(lowered);
     }
     h.digest64()
 }
 
-impl Fp<'_, '_> {
+impl<'a, 'p> Fp<'a, 'p> {
+    fn new(p: &'a Parsed<'p>, b: &'a Bound, cat: Option<&'a Catalog>, template: bool) -> Self {
+        Self { p, b, cat, template, occurrence: std::cell::OnceCell::new() }
+    }
+
     fn ast(&self) -> &Ast {
         self.p.ast
+    }
+
+    /// How many range variables before `rel` scan the table it scans.
+    fn occurrence(&self, rel: u32) -> u64 {
+        // A statement of a few relations is counted where it stands, with
+        // no table to build (one expression is hashed at a time when group
+        // keys are matched); a wide one is counted once.
+        if self.b.rels.len() <= 16 {
+            let table = self.b.rels.get(rel as usize).and_then(|r| r.table);
+            let before = self.b.rels.iter().take(rel as usize);
+            return before.filter(|x| table.is_some() && x.table == table).count() as u64;
+        }
+        let all = self.occurrence.get_or_init(|| {
+            let mut seen: std::collections::HashMap<TableId, u32> =
+                std::collections::HashMap::new();
+            self.b
+                .rels
+                .iter()
+                .map(|r| match r.table {
+                    Some(t) => {
+                        let n = seen.entry(t).or_insert(0);
+                        *n += 1;
+                        *n - 1
+                    }
+                    None => 0,
+                })
+                .collect()
+        });
+        all.get(rel as usize).map_or(0, |&n| u64::from(n))
     }
 
     fn statement(&self, seed: u64) -> u128 {
@@ -92,14 +137,34 @@ impl Fp<'_, '_> {
         let Some(r) = self.b.rels.get(rel as usize) else { return mix(1, &[u64::from(rel)]) };
         match (r.table, self.cat) {
             (Some(t), Some(cat)) => {
-                let occurrence =
-                    self.b.rels[..rel as usize].iter().filter(|x| x.table == Some(t)).count()
-                        as u64;
+                let occurrence = self.occurrence(rel);
                 mix(2, &[cat.table(t).map_or(u64::from(t.0), |x| x.key.raw()), occurrence])
             }
             (Some(TableId(t)), None) => mix(2, &[u64::from(t), u64::from(rel)]),
             _ => mix(3, &[u64::from(rel)]),
         }
+    }
+
+    /// `h`, the hash of what the dotted name `e` resolved to (spelled
+    /// `covered`, in relation `rel`), with what the name navigates below it:
+    /// `s.x` and `s.y` under one derived column, `j.a` and `j.b` into one
+    /// JSON column, are different values. Unchanged when nothing follows.
+    fn below(&self, e: ExprId, rel: u32, covered: &str, h: u64) -> u64 {
+        if !matches!(self.ast().exprs[e], Expr::Field { .. }) {
+            return h;
+        }
+        let src = self.p.src;
+        let rel_name = self.b.rels.get(rel as usize).and_then(|r| r.name).map(|n| n.sp.text(src));
+        crate::ir::walk::with_chain_names(self.ast(), e, |names| {
+            let from = crate::ir::walk::uncovered(src, names, rel_name, covered);
+            if from == names.len() {
+                return h;
+            }
+            let mut parts = vec![h];
+            parts.extend(names[from..].iter().map(|n| lower_hash(n.sp.text(src))));
+            mix(15, &parts)
+        })
+        .unwrap_or(h)
     }
 
     fn names(&self, s: crate::base::Span<Name>) -> u64 {
@@ -128,11 +193,30 @@ impl Fp<'_, '_> {
     fn expr(&self, e: ExprId) -> u64 {
         match self.b.refs.get(e.raw() as usize).copied().unwrap_or(Ref::None) {
             Ref::Column { rel, col } => {
-                let key =
-                    self.cat.and_then(|c| c.column(col)).map_or(u64::from(col.0), |c| c.key.raw());
-                return mix(10, &[self.rel_sig(rel), key]);
+                let column = self.cat.and_then(|c| c.column(col));
+                let key = column.map_or(u64::from(col.0), |c| c.key.raw());
+                let h = mix(10, &[self.rel_sig(rel), key]);
+                return match column {
+                    Some(c) => self.below(e, rel, c.path, h),
+                    None => h,
+                };
             }
-            Ref::Derived { rel, index } => return mix(11, &[self.rel_sig(rel), u64::from(index)]),
+            Ref::Derived { rel, index } => {
+                let h = mix(11, &[self.rel_sig(rel), u64::from(index)]);
+                if !matches!(self.ast().exprs[e], Expr::Field { .. }) {
+                    return h;
+                }
+                let name = self.b.rels.get(rel as usize).and_then(|r| {
+                    let o = self.b.outs.get((r.outs.0 + index) as usize)?;
+                    o.name
+                        .map(|n| n.sp.text(self.p.src))
+                        .or_else(|| o.col_name.and_then(|c| self.cat?.column(c)).map(|c| c.leaf()))
+                });
+                return match name {
+                    Some(n) => self.below(e, rel, n, h),
+                    None => h,
+                };
+            }
             Ref::Element { rel } => {
                 // `it` or `it.a.b`: the element's relation plus the field path.
                 let mut tail = Vec::new();
@@ -519,9 +603,18 @@ impl Fp<'_, '_> {
                 items.push(mix(194, &[kind as u64, self.from(l), self.from(r), c]));
             }
             From::Paren(i) => self.inner_block(i, items, conds),
-            From::Table { time_travel, sample, .. } => {
+            From::Table { path, time_travel, sample, .. } => {
                 let rel = self.b.from_rel.get(f.raw() as usize).copied().unwrap_or(u32::MAX);
                 let sig = if rel == u32::MAX { 0 } else { self.rel_sig(rel) };
+                // A catalog table is its key (in `sig`). What is not says
+                // which it reads: the CTE, or the name of a table the
+                // catalog does not hold. Their relations hash by position
+                // alone, so `FROM a` and `FROM b` were one fingerprint.
+                let sig = match self.b.froms.get(f.raw() as usize) {
+                    Some(&FromBind::Cte(i)) => mix(201, &[sig, u64::from(i)]),
+                    Some(FromBind::Unknown) => mix(202, &[sig, self.names(path)]),
+                    _ => sig,
+                };
                 items.push(mix(
                     195,
                     &[
@@ -535,6 +628,41 @@ impl Fp<'_, '_> {
             From::Unnest { e, offset, .. } => {
                 items.push(mix(197, &[self.expr(e), u64::from(offset.is_some())]));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 0.5.6: names are lowered and hashed a block at a time. The digest is
+    /// the one a byte at a time gave: fingerprints do not move.
+    #[test]
+    fn lower_hash_is_the_digest_of_the_lowered_bytes() {
+        let byte_at_a_time = |s: &str| {
+            let mut h = Hasher::new();
+            for b in s.bytes() {
+                h.update(&[b.to_ascii_lowercase()]);
+            }
+            h.digest64()
+        };
+        let long = "Order_ID_".repeat(40);
+        for s in [
+            "",
+            "a",
+            "A",
+            "Order_ID",
+            "ÉCOLE.Ünïcode",
+            "x".repeat(63).as_str(),
+            "X".repeat(64).as_str(),
+            "Y".repeat(65).as_str(),
+            "Zz".repeat(64).as_str(),
+            &long,
+        ] {
+            assert_eq!(lower_hash(s), byte_at_a_time(s), "{} bytes", s.len());
+            assert_eq!(lower_hash(s), lower_hash(&s.to_ascii_uppercase()));
+            assert_eq!(lower_hash(s), graph_r::hash::xxh3_64(s.to_ascii_lowercase().as_bytes()));
         }
     }
 }

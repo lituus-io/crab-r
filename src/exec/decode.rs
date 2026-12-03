@@ -483,10 +483,7 @@ fn render(
     }
     let Event::Str(raw) = v else { return Err(bad("scalar is not a string")) };
     let text = raw.decode(tmp)?;
-    if field.ty.bare_json()
-        && !text.is_empty()
-        && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
-    {
+    if field.ty.bare_json() && is_json_scalar(text) {
         out.push_str(text);
     } else {
         escape_into(text, out);
@@ -540,6 +537,18 @@ fn base64_decode(s: &str, out: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
+/// `text` is a JSON number or boolean as it stands. BigQuery writes a
+/// FLOAT64 that is no number as `NaN`, `Infinity` or `-Infinity`, which
+/// JSON has no token for: those stay strings.
+fn is_json_scalar(text: &str) -> bool {
+    if text == "true" || text == "false" {
+        return true;
+    }
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    digits.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && digits.bytes().all(|b| b.is_ascii_digit() || b"+-.eE".contains(&b))
+}
+
 /// Map an error response (`{"error": {...}}`) and its HTTP status to a
 /// typed error.
 pub(crate) fn api_error(status: u16, body: &[u8]) -> Error {
@@ -548,6 +557,14 @@ pub(crate) fn api_error(status: u16, body: &[u8]) -> Error {
     match (status, reason.as_str()) {
         (_, "bytesBilledLimitExceeded") => Error::BytesLimit { message },
         (401, _) => Error::Unauthenticated { message },
+        // A throttle is sent as 403, and is not a refusal of access: it is
+        // reported as the 429 it means, which is retried.
+        (_, "rateLimitExceeded" | "jobRateLimitExceeded") => Error::Api { status: 429, message },
+        // Out of quota, or of resources for this query: neither a refusal of
+        // access nor a fault in the SQL a repair could mend.
+        (_, "quotaExceeded" | "resourcesExceeded" | "responseTooLarge") => {
+            Error::Api { status, message }
+        }
         (_, "accessDenied") | (403, _) => Error::Denied { message },
         (_, "invalidQuery" | "notFound" | "invalid") | (400, _) => {
             let pos = position(&message);
@@ -648,6 +665,70 @@ mod tests {
         assert!(matches!(api_error(403, b"{}"), Error::Denied { .. }));
         assert!(matches!(api_error(401, b"{}"), Error::Unauthenticated { .. }));
         assert!(api_error(503, b"busy").is_retriable());
+    }
+
+    /// 0.5.6: BigQuery sends throttles and quota as 403, and resource limits
+    /// as 400; they were reported as access denied and as invalid SQL.
+    #[test]
+    fn throttles_and_limits_are_neither_denials_nor_sql_errors() {
+        let body = |reason: &str| {
+            format!(
+                r#"{{"error":{{"code":403,"message":"m","errors":[{{"reason":"{reason}"}}]}}}}"#
+            )
+        };
+        for reason in ["rateLimitExceeded", "jobRateLimitExceeded"] {
+            let e = api_error(403, body(reason).as_bytes());
+            assert!(matches!(e, Error::Api { status: 429, .. }), "{reason}: {e:?}");
+            assert!(e.is_retriable() && !e.is_sql_error(), "{reason}");
+        }
+        let e = api_error(403, body("quotaExceeded").as_bytes());
+        assert!(matches!(e, Error::Api { status: 403, .. }), "{e:?}");
+        for reason in ["resourcesExceeded", "responseTooLarge"] {
+            let e = api_error(400, body(reason).as_bytes());
+            assert!(matches!(e, Error::Api { status: 400, .. }), "{reason}: {e:?}");
+            assert!(!e.is_sql_error() && !e.is_retriable(), "{reason}");
+        }
+        // What is a refusal stays one.
+        assert!(matches!(api_error(403, body("accessDenied").as_bytes()), Error::Denied { .. }));
+        assert!(matches!(
+            api_error(403, body("billingNotEnabled").as_bytes()),
+            Error::Denied { .. }
+        ));
+    }
+
+    /// 0.5.6: a nested FLOAT64 that is no number was written bare
+    /// (`[NaN]`), which is not JSON.
+    #[test]
+    fn nested_scalars_are_json_or_strings() {
+        for (text, bare) in [
+            ("1", true),
+            ("-12.5", true),
+            ("1.5e-7", true),
+            ("2E+10", true),
+            ("true", true),
+            ("false", true),
+            ("NaN", false),
+            ("Infinity", false),
+            ("-Infinity", false),
+            ("", false),
+            ("-", false),
+            ("abc", false),
+            ("True", false),
+            ("1 OR 1", false),
+        ] {
+            assert_eq!(is_json_scalar(text), bare, "{text:?}");
+        }
+        let resp = r#"{"rows":[{"f":[{"v":[{"v":"NaN"},{"v":"1.5"},{"v":"-Infinity"}]}]}],
+          "schema":{"fields":[{"name":"xs","type":"FLOAT","mode":"REPEATED"}]},
+          "jobReference":{"projectId":"p","jobId":"j","location":"US"},
+          "totalRows":"1","jobComplete":true}"#;
+        let schema = parse_page(resp.as_bytes()).unwrap().schema.unwrap();
+        let mut b = batch_for(&schema, 1);
+        decode_rows(resp.as_bytes(), &schema, &mut b, 10, &mut Scratch::default()).unwrap();
+        let Cell::Str(cell) = b.columns[0].get(0) else { panic!("a rendered array") };
+        assert_eq!(cell, r#"["NaN",1.5,"-Infinity"]"#);
+        let mut s = Scanner::new(cell);
+        while s.next_event().unwrap().is_some() {}
     }
 
     #[test]

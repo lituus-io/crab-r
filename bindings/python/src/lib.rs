@@ -165,7 +165,7 @@ fn take<T: for<'a, 'py> FromPyObject<'a, 'py>>(
 fn argv(
     targets: &Bound<'_, PyTuple>,
     options: Option<&Bound<'_, PyDict>>,
-) -> PyResult<(Vec<String>, Option<std::path::PathBuf>)> {
+) -> PyResult<(Vec<String>, Option<SqlFile>)> {
     let mut out: Vec<String> = Vec::new();
     for t in targets.iter() {
         out.push(t.extract()?);
@@ -198,19 +198,57 @@ fn argv(
     if let Some(sql) = sql {
         // SQL travels through a private file so any text, however long, is
         // passed verbatim.
-        let path = std::env::temp_dir().join(format!(
-            "crab-r-{}-{}.sql",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        std::fs::write(&path, sql).map_err(|e| CrabError::new_err(format!("sql: {e}")))?;
+        let held = SqlFile::write(&sql).map_err(|e| CrabError::new_err(format!("sql: {e}")))?;
         out.push("--sql".into());
-        out.push(path.to_string_lossy().into_owned());
-        file = Some(path);
+        out.push(held.0.to_string_lossy().into_owned());
+        file = Some(held);
     }
     Ok((out, file))
+}
+
+/// The file `sql=` travels in: created new and readable by its owner alone,
+/// and removed when this is dropped, on every path out (the options are
+/// parsed, and the file read, before then).
+struct SqlFile(std::path::PathBuf);
+
+impl SqlFile {
+    fn write(sql: &str) -> std::io::Result<Self> {
+        use std::io::Write as _;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut last = None;
+        // A name that exists (another process, a link put there) is never
+        // opened: the next name is tried.
+        for _ in 0..16 {
+            let path = std::env::temp_dir().join(format!(
+                "crab-r-{}-{}-{}.sql",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos()),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let mut open = std::fs::OpenOptions::new();
+            open.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+            match open.open(&path) {
+                Ok(mut f) => {
+                    let held = Self(path);
+                    f.write_all(sql.as_bytes())?;
+                    return Ok(held);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| std::io::Error::other("no free name")))
+    }
+}
+
+impl Drop for SqlFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 fn report_dict<'py>(
@@ -244,6 +282,8 @@ fn describe<'py>(
     let metadata: bool = take(options, "metadata_server")?.unwrap_or(false);
     let (args, sql_file) = argv(targets, options)?;
     let parsed = app::parse(args);
+    // Read while parsing: gone before anything else can fail.
+    drop(sql_file);
     let opts = parsed.map_err(pyo3::exceptions::PyValueError::new_err)?;
     let opts = opts.with_credentials(credentials(token, metadata));
     let rt = runtime()?;
@@ -252,9 +292,6 @@ fn describe<'py>(
         let run = rt.block_on(app::run(&opts, &mut |line| log.push(line.to_owned())));
         (run, log)
     });
-    if let Some(f) = sql_file {
-        let _ = std::fs::remove_file(f);
-    }
     report_dict(py, run, &log)
 }
 
@@ -418,23 +455,23 @@ fn name(s: &str) -> PyResult<crab::base::key::BqName<'_>> {
 /// A BigQuery name, given in any spelling, as a lineage export's id:
 /// `bq://project/dataset/table#column` (the project lowercased).
 #[pyfunction]
-fn bq_id(s: &str) -> PyResult<String> {
-    Ok(name(s)?.bq_id())
+fn bq_id(name: &str) -> PyResult<String> {
+    Ok(self::name(name)?.bq_id())
 }
 
 /// A BigQuery name, given in any spelling, in the path form
 /// `bq://project/dataset/table/column`: the key for a document store that
 /// drops a url's `#fragment`.
 #[pyfunction]
-fn bq_path(s: &str) -> PyResult<String> {
-    Ok(name(s)?.bq_path())
+fn bq_path(name: &str) -> PyResult<String> {
+    Ok(self::name(name)?.bq_path())
 }
 
 /// A BigQuery name, given in any spelling, as the warehouse spells it:
 /// `project.dataset.table.column`.
 #[pyfunction]
-fn dotted(s: &str) -> PyResult<String> {
-    Ok(name(s)?.dotted())
+fn dotted(name: &str) -> PyResult<String> {
+    Ok(self::name(name)?.dotted())
 }
 
 /// Fetch a published store (`gs://bucket/prefix` or a directory) into
@@ -927,7 +964,7 @@ fn offline_call(
         .map_err(pyo3::exceptions::PyValueError::new_err)?;
     let names: Vec<String> = supplied.into_iter().map(|(t, _)| t).collect();
     let targets = PyTuple::new(py, &names)?;
-    let (mut args, _) = argv(&targets, options)?;
+    let (mut args, _sql_file) = argv(&targets, options)?;
     if let Some(s) = store {
         args.push("--store".into());
         args.push(s);

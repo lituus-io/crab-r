@@ -17,6 +17,7 @@
 //! - [`date`]: proleptic-Gregorian civil-date arithmetic.
 //! - [`prng`]: deterministic SplitMix64 / xoshiro256** generators.
 //! - [`budget`]: per-request spending limits.
+//! - [`stack`]: room for a walk over a tall statement to recurse.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs, missing_debug_implementations, rust_2018_idioms, unreachable_pub)]
@@ -40,6 +41,7 @@ pub mod json;
 pub mod key;
 pub mod pool;
 pub mod prng;
+pub mod stack;
 pub mod text;
 
 pub use budget::{Budget, Spend};
